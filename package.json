@@ -1,0 +1,48 @@
+{
+  "name": "middleware-auto-health",
+  "version": "1.0.0",
+  "description": "Auto Health — Stall-aware, quota-evicting weighted routing middleware for Magpie AI Gateway",
+  "type": "module",
+  "files": [
+    "auto-health.middleware.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-middleware",
+    "auto-health",
+    "routing",
+    "failover",
+    "quota",
+    "llm-gateway"
+  ],
+  "author": "zhanglove2003",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhanglove2003/magpie-middleware-auto-health.git"
+  },
+  "homepage": "https://github.com/zhanglove2003/magpie-middleware-auto-health#readme",
+  "bugs": {
+    "url": "https://github.com/zhanglove2003/magpie-middleware-auto-health/issues"
+  },
+  "magpie": {
+    "name": "Auto Health",
+    "middleware": "./auto-health.middleware.js",
+    "summary": {
+      "en": "Auto-evict zero-balance / exhausted accounts until credits return, with stall-aware health decay and TTFT-weighted routing",
+      "zh": "无余额/无积分/额度耗尽自动踢出路由直到恢复积分，融合断流分级健康衰减与首字延迟加权路由"
+    },
+    "options": {
+      "exhaustedThreshold": 99.5,
+      "probeCooldownMin": 60,
+      "halfLifeMin": 3,
+      "ttftBaseMs": 4000
+    }
+  }
+}
