@@ -7,13 +7,18 @@
 //    - Channel B (error detection): onResponse / onUsage catches HTTP 402 or quota/balance exhaustion errors -> skip;
 //      performs a single half-open probe after probeCooldownMin or next 00:05 UTC+8, restoring immediately on 200.
 //    - Fail Fast when every candidate account in the group is exhausted.
-// 2. Exact provider + provider/model two-level isolation (prevents substring cross-penalty such as workbuddy -> workbuddy-ai).
-// 3. Severity-graded fault scoring + exponential time decay + fast 200 recovery + EWMA TTFT speed weighting + relative normalization.
+// 2. Temporary fault circuit breaker (breaks session affinity on consecutive stalls/5xx/empty-200/auth failures,
+//    then runs a single half-open probe after cooldown with exponential backoff until 200 recovery).
+// 3. Exact provider + provider/model two-level isolation (prevents substring cross-penalty such as workbuddy -> workbuddy-ai).
+// 4. Severity-graded fault scoring + exponential time decay + fast 200 recovery + EWMA TTFT speed weighting + relative normalization.
 
 const DEFAULT_EXHAUSTED_THRESHOLD = 99.5
 const DEFAULT_PROBE_COOLDOWN_MS = 60 * 60 * 1000
 const DEFAULT_HALF_LIFE_MS = 3 * 60 * 1000
 const DEFAULT_TTFT_BASE_MS = 4000
+const DEFAULT_CIRCUIT_THRESHOLD = 2
+const DEFAULT_CIRCUIT_COOLDOWN_MS = 3 * 60 * 1000
+const MAX_CIRCUIT_COOLDOWN_MS = 15 * 60 * 1000
 
 const SHORT_CANCEL_MS = 2500
 const MAX_PENALTY = 10
@@ -64,11 +69,17 @@ const managedRefs = new Map()
 // { source: 'quota' | 'error', reason, since, until, probingUntil, label }
 const exhaustedMap = new Map()
 
+// key ("ref:<ref>" | "mem:<provider/model>") ->
+// { fails, trips, openUntil, probingUntil, lastFailAt, reason, label }
+const circuitMap = new Map()
+
 const cfg = {
   exhaustedThreshold: DEFAULT_EXHAUSTED_THRESHOLD,
   probeCooldownMs: DEFAULT_PROBE_COOLDOWN_MS,
   halfLifeMs: DEFAULT_HALF_LIFE_MS,
   ttftBaseMs: DEFAULT_TTFT_BASE_MS,
+  circuitThreshold: DEFAULT_CIRCUIT_THRESHOLD,
+  circuitCooldownMs: DEFAULT_CIRCUIT_COOLDOWN_MS,
 }
 
 function applyOptions(options) {
@@ -83,6 +94,12 @@ function applyOptions(options) {
   if (Number.isFinite(hlMs) && hlMs > 0) cfg.halfLifeMs = hlMs
   const ttft = Number(options.ttftBaseMs)
   if (Number.isFinite(ttft) && ttft >= 200) cfg.ttftBaseMs = ttft
+  const cTh = Number(options.circuitThreshold)
+  if (Number.isFinite(cTh) && cTh >= 0) cfg.circuitThreshold = Math.floor(cTh)
+  const cCdMin = Number(options.circuitCooldownMin)
+  if (Number.isFinite(cCdMin) && cCdMin > 0) cfg.circuitCooldownMs = cCdMin * 60 * 1000
+  const cCdMs = Number(options.circuitCooldownMs)
+  if (Number.isFinite(cCdMs) && cCdMs > 0) cfg.circuitCooldownMs = cCdMs
 }
 
 function nowMs() {
@@ -228,6 +245,128 @@ function clearExhausted(key, why) {
   console.log(`auto-health: restored ${prev.label} (${why})`)
 }
 
+// ---------- Temporary fault circuit breaker ----------
+function circuitKeysFor(ref, memberKey) {
+  const keys = []
+  if (ref) keys.push(`ref:${ref}`)
+  if (memberKey) keys.push(`mem:${memberKey}`)
+  return keys
+}
+
+function findActiveCircuit(ref, memberKey) {
+  for (const key of circuitKeysFor(ref, memberKey)) {
+    const rec = circuitMap.get(key)
+    if (rec && rec.openUntil > 0) return { key, rec }
+  }
+  return null
+}
+
+function recordCircuitFail(ref, memberKey, reason, label, now) {
+  if (cfg.circuitThreshold <= 0) return
+  const keys = circuitKeysFor(ref, memberKey)
+  if (!keys.length) return
+
+  const windowMs = Math.max(cfg.halfLifeMs * 2, cfg.circuitCooldownMs)
+  let loggedOpen = false
+
+  for (const key of keys) {
+    let rec = circuitMap.get(key)
+    if (!rec) {
+      rec = { fails: 0, trips: 0, openUntil: 0, probingUntil: 0, lastFailAt: 0, reason: '', label: label || key }
+      circuitMap.set(key, rec)
+    }
+
+    const wasOpenOrProbing = rec.openUntil > 0 && (now < rec.openUntil || now <= rec.probingUntil)
+    if (!wasOpenOrProbing && rec.lastFailAt > 0 && now - rec.lastFailAt > windowMs) {
+      rec.fails = 0
+      rec.trips = 0
+    }
+
+    rec.fails += 1
+    rec.lastFailAt = now
+    rec.reason = reason
+    if (label) rec.label = label
+
+    if (wasOpenOrProbing || rec.fails >= cfg.circuitThreshold) {
+      rec.trips = Math.min(4, rec.trips + 1)
+      const cooldown = Math.min(
+        MAX_CIRCUIT_COOLDOWN_MS,
+        cfg.circuitCooldownMs * Math.pow(2, rec.trips - 1)
+      )
+      rec.openUntil = now + cooldown
+      rec.probingUntil = 0
+      if (!loggedOpen) {
+        loggedOpen = true
+        const mins = Math.max(1, Math.round(cooldown / 60000))
+        console.log(
+          `auto-health: circuit open ${rec.label} (${reason}, fails=${rec.fails}, cooldown=${mins}m)`
+        )
+      }
+    }
+  }
+}
+
+function clearCircuit(ref, memberKey, why, now) {
+  let logged = false
+  const dropKey = (key) => {
+    const prev = circuitMap.get(key)
+    if (!prev) return
+    circuitMap.delete(key)
+    if (!logged && prev.openUntil > 0) {
+      logged = true
+      console.log(`auto-health: circuit closed ${prev.label} (${why})`)
+    }
+  }
+  if (ref) dropKey(`ref:${ref}`)
+  if (memberKey) {
+    dropKey(`mem:${memberKey}`)
+    for (const [r, info] of managedRefs) {
+      if (info.memberKey === memberKey) {
+        const rec = circuitMap.get(`ref:${r}`)
+        if (rec && (rec.openUntil === 0 || rec.probingUntil >= now || now >= rec.openUntil)) {
+          dropKey(`ref:${r}`)
+        }
+      }
+    }
+  }
+}
+
+function checkCircuitSkip(ref, memberKey, now) {
+  const hit = findActiveCircuit(ref, memberKey)
+  if (!hit) return null
+  const { rec } = hit
+  if (now < rec.openUntil) return { skip: true }
+  if (now < rec.probingUntil) return { skip: true }
+
+  const probeUntil = now + PROBE_INFLIGHT_MS
+  for (const key of circuitKeysFor(ref, memberKey)) {
+    const r = circuitMap.get(key)
+    if (r && r.openUntil > 0) r.probingUntil = probeUntil
+  }
+  console.log(`auto-health: circuit half-open probe ${rec.label} (${rec.reason})`)
+  return null
+}
+
+function unlockCircuit(ref, memberKey, now) {
+  for (const key of circuitKeysFor(ref, memberKey)) {
+    const r = circuitMap.get(key)
+    if (r && r.openUntil > now) {
+      r.openUntil = now
+      r.probingUntil = 0
+    }
+  }
+}
+
+function pruneCircuits(now) {
+  for (const [key, rec] of circuitMap) {
+    if (rec.openUntil === 0 && now - rec.lastFailAt > STALE_TTL_MS) {
+      circuitMap.delete(key)
+    } else if (rec.openUntil > 0 && now - rec.openUntil > STALE_TTL_MS) {
+      circuitMap.delete(key)
+    }
+  }
+}
+
 function checkSeatQuota(seat, now) {
   const { provider, memberKey, ref, rawKey } = parseSeat(seat)
   const exKey = exhaustKeyOf(ref, memberKey, provider)
@@ -327,6 +466,8 @@ export function onAccount(account, ctx) {
     if (exhaustedMap.has(exKey)) {
       clearExhausted(exKey, `credits-restored used=${used.toFixed(1)}%`)
     }
+    const circuitDecision = checkCircuitSkip(ref, memberKey, now)
+    if (circuitDecision) return circuitDecision
     return
   }
 
@@ -346,6 +487,9 @@ export function onAccount(account, ctx) {
     console.log(`auto-health: half-open probe ${rec.label} (${tag})`)
     return
   }
+
+  const circuitDecision = checkCircuitSkip(ref, memberKey, now)
+  if (circuitDecision) return circuitDecision
 }
 
 // ---------- Hook 2: onResponse (error-based exhaustion detection) ----------
@@ -496,6 +640,9 @@ export function onUsage(row, options) {
         }
       }
     }
+    clearCircuit(ref, memberKey, 'recovered-200', now)
+  } else if ((cls.kind === 'fail' || cls.kind === 'empty') && isManaged(ref, memberKey, provider, now)) {
+    recordCircuitFail(ref, memberKey, cls.reason, memberKey || provider, now)
   }
 
   if (memberKey) {
@@ -508,6 +655,9 @@ export function onUsage(row, options) {
   if (modelStats.size + providerStats.size > 128) {
     pruneMap(modelStats, now, cfg.halfLifeMs)
     pruneMap(providerStats, now, cfg.halfLifeMs)
+  }
+  if (circuitMap.size > 128) {
+    pruneCircuits(now)
   }
 }
 
@@ -555,6 +705,7 @@ export const strategies = {
 
     const now = nowMs()
     const active = []
+    const circuitOpen = []
     const evicted = []
 
     for (let i = 0; i < seats.length; i++) {
@@ -564,9 +715,23 @@ export const strategies = {
 
       if (checkSeatQuota(seat, now)) {
         evicted.push(i)
+        continue
+      }
+
+      const circuitHit = findActiveCircuit(ref, memberKey)
+      if (circuitHit && now < circuitHit.rec.openUntil) {
+        circuitOpen.push({ i, openUntil: circuitHit.rec.openUntil, ref, memberKey })
       } else {
         active.push({ i, seat, ev: evaluateSeat(seat, now) })
       }
+    }
+
+    // If every non-exhausted seat is temporarily circuit-open, allow the earliest-expiring one to probe
+    // rather than deadlocking the entire pool (exhausted accounts still fail fast).
+    circuitOpen.sort((a, b) => a.openUntil - b.openUntil)
+    if (active.length === 0 && circuitOpen.length > 0) {
+      const earliest = circuitOpen[0]
+      unlockCircuit(earliest.ref, earliest.memberKey, now)
     }
 
     let minPenalty = Infinity
@@ -586,6 +751,6 @@ export const strategies = {
       }
     })
 
-    return [...weightedShuffle(weightedActive), ...evicted]
+    return [...weightedShuffle(weightedActive), ...circuitOpen.map((c) => c.i), ...evicted]
   },
 }

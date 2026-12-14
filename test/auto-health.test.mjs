@@ -107,3 +107,72 @@ test('ignores 400 and short 499, isolates workbuddy from workbuddy-ai, penalizes
   rates = sampleFirst(seats)
   assert.ok(rates[3] < rates[2] * 0.5, 'empty-200 model should drop well below sibling model')
 })
+
+test('circuit breaker trips after 2 consecutive stalls (even on known-quota accounts), breaks session affinity, probes after cooldown, and recovers on 200', async () => {
+  const soon = futureSoon()
+  const seats = [
+    { key: 'cb-trae/deepseek-max', weight: 5, known: true, used: 20, soon, account: { ref: 'acc-cb-1', provider: 'cb-trae' } },
+    { key: 'cb-wb/deepseek-sg', weight: 2, known: true, used: 30, soon, account: { ref: 'acc-cb-2', provider: 'cb-wb' } },
+  ]
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60 }
+  strategies['weight-health']({}, seats, opts)
+
+  // 1st stall does NOT trip circuit yet (preserves prompt cache on single glitch)
+  onUsage({ provider: 'cb-trae', model: 'deepseek-max', status: 499, ms: 21000, out: 0 }, opts)
+  assert.equal(
+    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
+    undefined
+  )
+
+  // 2nd consecutive stall trips circuit -> onAccount returns skip:true even with known quota
+  onUsage({ provider: 'cb-trae', model: 'deepseek-max', status: 499, ms: 22000, out: 0 }, opts)
+  assert.deepEqual(
+    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
+    { skip: true }
+  )
+  // Healthy sibling stays active and is ranked first
+  assert.deepEqual(strategies['weight-health']({}, seats, opts), [1, 0])
+  assert.equal(
+    onAccount({ ref: 'acc-cb-2', provider: 'cb-wb', model: 'deepseek-sg', known: true, used: 30 }, { options: opts }),
+    undefined
+  )
+
+  // After cooldown, only 1 half-open probe is allowed; concurrent 2nd call still skips
+  await new Promise((r) => setTimeout(r, 80))
+  assert.equal(
+    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
+    undefined
+  )
+  assert.deepEqual(
+    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
+    { skip: true }
+  )
+
+  // Probe succeeds -> circuit closes immediately
+  onUsage({ provider: 'cb-trae', model: 'deepseek-max', status: 200, ms: 3000, ttft_ms: 1200, out: 200 }, opts)
+  assert.equal(
+    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
+    undefined
+  )
+})
+
+test('when all non-exhausted seats are circuit-open, unlocks the earliest-expiring seat instead of deadlocking', () => {
+  const seats = [
+    { key: 'pool-a/m1', weight: 3, account: { ref: 'acc-pa', provider: 'pool-a' } },
+    { key: 'pool-b/m1', weight: 3, account: { ref: 'acc-pb', provider: 'pool-b' } },
+  ]
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000 }
+  strategies['weight-health']({}, seats, opts)
+
+  // Trip both
+  onUsage({ provider: 'pool-a', model: 'm1', status: 502, ms: 5000, out: 0 }, opts)
+  onUsage({ provider: 'pool-a', model: 'm1', status: 502, ms: 5000, out: 0 }, opts)
+  onUsage({ provider: 'pool-b', model: 'm1', status: 502, ms: 5000, out: 0 }, opts)
+  onUsage({ provider: 'pool-b', model: 'm1', status: 502, ms: 5000, out: 0 }, opts)
+
+  // Strategy unlocks earliest-expiring (index 0) and places it first
+  const order = strategies['weight-health']({}, seats, opts)
+  assert.equal(order[0], 0)
+  assert.equal(onAccount({ ref: 'acc-pa', provider: 'pool-a', model: 'm1' }, { options: opts }), undefined)
+  assert.deepEqual(onAccount({ ref: 'acc-pb', provider: 'pool-b', model: 'm1' }, { options: opts }), { skip: true })
+})

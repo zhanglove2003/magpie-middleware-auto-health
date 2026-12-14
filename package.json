@@ -1,6 +1,6 @@
 {
   "name": "middleware-auto-health",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Auto Health — Stall-aware, quota-evicting weighted routing middleware for Magpie AI Gateway",
   "type": "module",
   "files": [
@@ -42,7 +42,9 @@
       "exhaustedThreshold": 99.5,
       "probeCooldownMin": 60,
       "halfLifeMin": 3,
-      "ttftBaseMs": 4000
+      "ttftBaseMs": 4000,
+      "circuitThreshold": 2,
+      "circuitCooldownMin": 3
     }
   }
 }
