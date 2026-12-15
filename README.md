@@ -1,3 +1,5 @@
+<img src="./auto-health.svg" width="96" height="96" alt="Auto Health">
+
 # Auto Health (`middleware-auto-health`)
 
 **Stall-aware, quota-evicting weighted routing middleware for [Magpie AI Gateway](https://github.com/yetone/magpie).**

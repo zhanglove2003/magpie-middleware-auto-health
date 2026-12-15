@@ -5,6 +5,7 @@
   "type": "module",
   "files": [
     "auto-health.middleware.js",
+    "auto-health.svg",
     "README.md",
     "LICENSE"
   ],
@@ -33,6 +34,7 @@
   },
   "magpie": {
     "name": "Auto Health",
+    "icon": "./auto-health.svg",
     "middleware": "./auto-health.middleware.js",
     "summary": {
       "en": "Auto-evict zero-balance / exhausted accounts until credits return, with stall-aware health decay and TTFT-weighted routing",
