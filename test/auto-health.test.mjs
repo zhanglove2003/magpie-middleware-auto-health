@@ -176,3 +176,182 @@ test('when all non-exhausted seats are circuit-open, unlocks the earliest-expiri
   assert.equal(onAccount({ ref: 'acc-pa', provider: 'pool-a', model: 'm1' }, { options: opts }), undefined)
   assert.deepEqual(onAccount({ ref: 'acc-pb', provider: 'pool-b', model: 'm1' }, { options: opts }), { skip: true })
 })
+
+import { events, onEvent } from '../auto-health.middleware.js'
+
+test('trips circuit immediately on deterministic 401/403 auth errors', () => {
+  const seats = [
+    { key: 'auth-p1/m1', weight: 5, account: { ref: 'acc-auth-1', provider: 'auth-p1' } },
+    { key: 'auth-p2/m1', weight: 5, account: { ref: 'acc-auth-2', provider: 'auth-p2' } },
+  ]
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000 }
+  strategies['weight-health']({}, seats, opts)
+
+  onResponse({ error: 'invalid_api_key' }, { status: 401, account: { ref: 'acc-auth-1', provider: 'auth-p1', model: 'm1' } })
+  assert.deepEqual(
+    onAccount({ ref: 'acc-auth-1', provider: 'auth-p1', model: 'm1' }, { options: opts }),
+    { skip: true }
+  )
+  assert.deepEqual(strategies['weight-health']({}, seats, opts), [1, 0])
+})
+
+test('onEvent detects SSE quota errors and evicts immediately', () => {
+  assert.ok(Array.isArray(events) && events.includes('error'))
+  const seats = [
+    { key: 'sse-p1/m1', weight: 4, account: { ref: 'acc-sse-1', provider: 'sse-p1' } },
+    { key: 'sse-p2/m1', weight: 4, account: { ref: 'acc-sse-2', provider: 'sse-p2' } },
+  ]
+  strategies['weight-health']({}, seats)
+
+  onEvent(
+    { type: 'error', error: { message: '当前账户积分已用完，请充值' } },
+    { account: { ref: 'acc-sse-1', provider: 'sse-p1', model: 'm1' } }
+  )
+  assert.deepEqual(
+    onAccount({ ref: 'acc-sse-1', provider: 'sse-p1', model: 'm1' }, {}),
+    { skip: true }
+  )
+  assert.equal(
+    onAccount({ ref: 'acc-sse-2', provider: 'sse-p2', model: 'm1' }, {}),
+    undefined
+  )
+})
+
+test('reads camelCase ttftMs and heavily deprioritizes sluggish seats', () => {
+  const seats = [
+    { key: 'spd-fast/m1', weight: 3 },
+    { key: 'spd-slow/m1', weight: 3 },
+  ]
+  const opts = { ttftBaseMs: 2000 }
+  for (let i = 0; i < 4; i++) {
+    onUsage({ provider: 'spd-fast', model: 'm1', status: 200, ms: 2000, ttftMs: 500, out: 100 }, opts)
+    onUsage({ provider: 'spd-slow', model: 'm1', status: 200, ms: 16000, ttftMs: 14000, out: 100 }, opts)
+  }
+  const counts = [0, 0]
+  for (let i = 0; i < 1000; i++) {
+    const order = strategies['weight-health']({}, seats, opts)
+    counts[order[0]]++
+  }
+  assert.ok(counts[0] > 900, `expected fast seat to win >90% of picks, got ${counts[0]}/1000`)
+})
+
+test('half-open probing seats rank after healthy seats and before cooling seats', async () => {
+  const seats = [
+    { key: 'mix-h/m1', weight: 3, account: { ref: 'acc-mix-h', provider: 'mix-h' } },
+    { key: 'mix-p/m1', weight: 3, account: { ref: 'acc-mix-p', provider: 'mix-p' } },
+    { key: 'mix-c/m1', weight: 3, account: { ref: 'acc-mix-c', provider: 'mix-c' } },
+  ]
+  const shortOpts = { circuitThreshold: 2, circuitCooldownMs: 60 }
+  const longOpts = { circuitThreshold: 2, circuitCooldownMs: 600_000 }
+  strategies['weight-health']({}, seats, longOpts)
+
+  // Trip seat 1 with a short cooldown and seat 2 with a long one
+  onUsage({ provider: 'mix-p', model: 'm1', status: 499, ms: 21000, out: 0 }, shortOpts)
+  onUsage({ provider: 'mix-p', model: 'm1', status: 499, ms: 21000, out: 0 }, shortOpts)
+  onUsage({ provider: 'mix-c', model: 'm1', status: 499, ms: 21000, out: 0 }, longOpts)
+  onUsage({ provider: 'mix-c', model: 'm1', status: 499, ms: 21000, out: 0 }, longOpts)
+
+  // Wait for seat 1's cooldown to elapse, then admit its single half-open probe
+  await new Promise((r) => setTimeout(r, 90))
+  assert.equal(
+    onAccount({ ref: 'acc-mix-p', provider: 'mix-p', model: 'm1', known: true, used: 10 }, { options: longOpts }),
+    undefined
+  )
+
+  // Healthy first, then the in-flight probe, then the still-cooling seat
+  assert.deepEqual(strategies['weight-health']({}, seats, longOpts), [0, 1, 2])
+  // A concurrent request to the probing seat is still skipped
+  assert.deepEqual(
+    onAccount({ ref: 'acc-mix-p', provider: 'mix-p', model: 'm1', known: true, used: 10 }, { options: longOpts }),
+    { skip: true }
+  )
+})
+
+test('does not unlock cooling seats while a half-open probe is in flight', async () => {
+  const seats = [
+    { key: 'npu-p/m1', weight: 3, account: { ref: 'acc-npu-p', provider: 'npu-p' } },
+    { key: 'npu-c/m1', weight: 3, account: { ref: 'acc-npu-c', provider: 'npu-c' } },
+  ]
+  const shortOpts = { circuitThreshold: 2, circuitCooldownMs: 60 }
+  const longOpts = { circuitThreshold: 2, circuitCooldownMs: 600_000 }
+  strategies['weight-health']({}, seats, longOpts)
+
+  onUsage({ provider: 'npu-p', model: 'm1', status: 499, ms: 21000, out: 0 }, shortOpts)
+  onUsage({ provider: 'npu-p', model: 'm1', status: 499, ms: 21000, out: 0 }, shortOpts)
+  onUsage({ provider: 'npu-c', model: 'm1', status: 499, ms: 21000, out: 0 }, longOpts)
+  onUsage({ provider: 'npu-c', model: 'm1', status: 499, ms: 21000, out: 0 }, longOpts)
+
+  await new Promise((r) => setTimeout(r, 90))
+  // Seat 0 cooldown elapsed -> admit its probe (now in-flight probing)
+  assert.equal(
+    onAccount({ ref: 'acc-npu-p', provider: 'npu-p', model: 'm1', known: true, used: 10 }, { options: longOpts }),
+    undefined
+  )
+
+  // Only probing (0) + cooling (1) remain: probing goes first, cooling is NOT unlocked
+  for (let i = 0; i < 5; i++) {
+    assert.deepEqual(strategies['weight-health']({}, seats, longOpts), [0, 1])
+  }
+  assert.deepEqual(
+    onAccount({ ref: 'acc-npu-c', provider: 'npu-c', model: 'm1', known: true, used: 10 }, { options: longOpts }),
+    { skip: true }
+  )
+})
+
+test('onEvent evicts on structured billing codes, Chinese arrears messages, and status 402', () => {
+  const seats = [
+    { key: 'sse2-a/m1', weight: 4, account: { ref: 'acc-sse2-a', provider: 'sse2-a' } },
+    { key: 'sse2-b/m1', weight: 4, account: { ref: 'acc-sse2-b', provider: 'sse2-b' } },
+    { key: 'sse2-c/m1', weight: 4, account: { ref: 'acc-sse2-c', provider: 'sse2-c' } },
+  ]
+  strategies['weight-health']({}, seats)
+
+  onEvent(
+    { type: 'error', error: { code: 'insufficient_quota', message: 'You exceeded your current quota' } },
+    { account: { ref: 'acc-sse2-a', provider: 'sse2-a', model: 'm1' } }
+  )
+  onEvent(
+    { type: 'error', error: { message: '账户欠费，请充值后继续使用' } },
+    { account: { ref: 'acc-sse2-b', provider: 'sse2-b', model: 'm1' } }
+  )
+  onEvent(
+    { type: 'error', error: { status: 402, message: 'payment required' } },
+    { account: { ref: 'acc-sse2-c', provider: 'sse2-c', model: 'm1' } }
+  )
+
+  assert.deepEqual(onAccount({ ref: 'acc-sse2-a', provider: 'sse2-a', model: 'm1' }, {}), { skip: true })
+  assert.deepEqual(onAccount({ ref: 'acc-sse2-b', provider: 'sse2-b', model: 'm1' }, {}), { skip: true })
+  assert.deepEqual(onAccount({ ref: 'acc-sse2-c', provider: 'sse2-c', model: 'm1' }, {}), { skip: true })
+})
+
+test('onEvent ignores non-billing SSE errors such as rate limits and invalid requests', () => {
+  const seats = [
+    { key: 'sse3-a/m1', weight: 4, account: { ref: 'acc-sse3-a', provider: 'sse3-a' } },
+    { key: 'sse3-b/m1', weight: 4, account: { ref: 'acc-sse3-b', provider: 'sse3-b' } },
+    { key: 'sse3-c/m1', weight: 4, account: { ref: 'acc-sse3-c', provider: 'sse3-c' } },
+  ]
+  strategies['weight-health']({}, seats)
+
+  // Throttling class must never evict even when the message mentions quota
+  onEvent(
+    { type: 'error', error: { type: 'rate_limit_error', message: 'TPM quota exceeded, retry after 5s' } },
+    { account: { ref: 'acc-sse3-a', provider: 'sse3-a', model: 'm1' } }
+  )
+  // Client validation error mentioning "balance" must not evict
+  onEvent(
+    {
+      type: 'error',
+      error: { type: 'invalid_request_error', message: 'Invalid parameter: balance is required', param: 'balance' },
+    },
+    { account: { ref: 'acc-sse3-b', provider: 'sse3-b', model: 'm1' } }
+  )
+  // Transient throttle wording without a structured type/code must not evict
+  onEvent(
+    { type: 'error', error: { message: 'TPM quota exceeded, retry after 5s' } },
+    { account: { ref: 'acc-sse3-c', provider: 'sse3-c', model: 'm1' } }
+  )
+
+  assert.equal(onAccount({ ref: 'acc-sse3-a', provider: 'sse3-a', model: 'm1' }, {}), undefined)
+  assert.equal(onAccount({ ref: 'acc-sse3-b', provider: 'sse3-b', model: 'm1' }, {}), undefined)
+  assert.equal(onAccount({ ref: 'acc-sse3-c', provider: 'sse3-c', model: 'm1' }, {}), undefined)
+})
