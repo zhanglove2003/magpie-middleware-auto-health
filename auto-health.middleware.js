@@ -388,10 +388,8 @@ function checkCircuitSkip(ref, memberKey, now) {
 function unlockCircuit(ref, memberKey, now) {
   for (const key of circuitKeysFor(ref, memberKey)) {
     const r = circuitMap.get(key)
-    if (r && r.openUntil > now) {
-      r.openUntil = now
-      r.probingUntil = 0
-    }
+    // Only shorten an active cooldown; never clobber an in-flight half-open probe.
+    if (r && r.openUntil > now) r.openUntil = now
   }
 }
 
@@ -473,6 +471,42 @@ function detectExhaustedResponse(status, body) {
   if (!text) return null
   const m = text.match(EXHAUSTED_BODY_RE)
   return m ? `err-${code}:${m[0].slice(0, 32)}` : null
+}
+
+// Structured billing identifiers carried by SSE error payloads.
+const SSE_BILLING_CODE_RE =
+  /^(insufficient_quota|insufficient_balance|billing_hard_limit_reached|quota_exceeded|payment_required|arrearage|out_of_credits)$/i
+
+// Client / throttling / overload classes that must never evict an account.
+const SSE_NON_BILLING_CODE_RE =
+  /^(invalid_request_error|rate_limit_error|overloaded_error|context_length_exceeded|server_error|authentication_error|permission_error|not_found_error|request_too_large|api_error|timeout_error|content_filter)$/i
+
+// Transient throttling wording (RPM/TPM windows, retry hints) that is not a billing exhaustion.
+const SSE_RATE_LIMIT_MSG_RE =
+  /rate[\s_-]?limit|too\s+many\s+requests|\b(rpm|tpm|rpd|qps)\b|per\s+(second|minute)|retry[\s_-]?after|频率|限流|请求过于频繁/i
+
+// Inspect only structured fields of an SSE error event — never regex-scan the whole serialized event.
+function detectSseExhaustedEvent(event) {
+  if (!event || typeof event !== 'object') return null
+  const err = event.error && typeof event.error === 'object' ? event.error : event
+
+  const status = Number(err.status || err.status_code || event.status)
+  const type = typeof err.type === 'string' ? err.type.trim() : ''
+  const code = err.code != null && typeof err.code !== 'object' ? String(err.code).trim() : ''
+  const rawMsg = typeof err.message === 'string' ? err.message : ''
+  const message = rawMsg.length > MAX_ERROR_SCAN_CHARS ? rawMsg.slice(0, MAX_ERROR_SCAN_CHARS) : rawMsg
+
+  if (status === 402) return 'sse-402-payment-required'
+
+  if (SSE_BILLING_CODE_RE.test(code) || SSE_BILLING_CODE_RE.test(type)) {
+    return `sse-err:${(code || type).slice(0, 32)}`
+  }
+  if (SSE_NON_BILLING_CODE_RE.test(code) || SSE_NON_BILLING_CODE_RE.test(type)) return null
+  if (!message) return null
+  if (SSE_RATE_LIMIT_MSG_RE.test(message)) return null
+
+  const m = message.match(EXHAUSTED_BODY_RE)
+  return m ? `sse-err:${m[0].slice(0, 32)}` : null
 }
 
 function extractContextMeta(ctx) {
@@ -583,17 +617,14 @@ export function onEvent(event, ctx) {
   const { ref, provider, memberKey } = extractContextMeta(ctx)
   if (!isManaged(ref, memberKey, provider, now)) return
 
-  const snippet = bodyToSnippet(event)
-  if (!snippet) return
-
-  const m = snippet.match(EXHAUSTED_BODY_RE)
-  if (m) {
+  const reason = detectSseExhaustedEvent(event)
+  if (reason) {
     const exKey = exhaustKeyOf(ref, memberKey, provider)
     markExhausted(
       exKey,
       {
         source: 'error',
-        reason: `sse-err:${m[0].slice(0, 32)}`,
+        reason,
         until: Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now)),
         label: memberKey || provider || ref,
       },
@@ -803,7 +834,9 @@ export const strategies = {
 
     const now = nowMs()
     const active = []
-    const circuitOpen = []
+    // cooling: cooldown still running (now < openUntil); probing: cooldown over, one half-open probe in flight
+    const circuitCooling = []
+    const circuitProbing = []
     const evicted = []
 
     for (let i = 0; i < seats.length; i++) {
@@ -817,18 +850,22 @@ export const strategies = {
       }
 
       const circuitHit = findActiveCircuit(ref, memberKey)
-      if (circuitHit && (now < circuitHit.rec.openUntil || now < circuitHit.rec.probingUntil)) {
-        circuitOpen.push({ i, openUntil: Math.max(circuitHit.rec.openUntil, circuitHit.rec.probingUntil), ref, memberKey })
+      const rec = circuitHit && circuitHit.rec
+      if (rec && now < rec.openUntil) {
+        circuitCooling.push({ i, openUntil: rec.openUntil, ref, memberKey })
+      } else if (rec && now < rec.probingUntil) {
+        circuitProbing.push({ i, probingUntil: rec.probingUntil, ref, memberKey })
       } else {
+        // Cooldown elapsed with no probe in flight: seat rejoins the weighted pool; onAccount admits the probe.
         active.push({ i, seat, ev: evaluateSeat(seat, now, cfg) })
       }
     }
 
-    // If every non-exhausted seat is temporarily circuit-open, allow the earliest-expiring one to probe
-    // rather than deadlocking the entire pool (exhausted accounts still fail fast).
-    circuitOpen.sort((a, b) => a.openUntil - b.openUntil)
-    if (active.length === 0 && circuitOpen.length > 0) {
-      const earliest = circuitOpen[0]
+    // If no seat can serve and nothing is being probed, release the earliest-expiring cooldown so the pool
+    // does not deadlock (exhausted accounts still fail fast). While a probe is in flight, never release more.
+    circuitCooling.sort((a, b) => a.openUntil - b.openUntil)
+    if (active.length === 0 && circuitProbing.length === 0 && circuitCooling.length > 0) {
+      const earliest = circuitCooling[0]
       unlockCircuit(earliest.ref, earliest.memberKey, now)
     }
 
@@ -849,6 +886,11 @@ export const strategies = {
       }
     })
 
-    return [...weightedShuffle(weightedActive), ...circuitOpen.map((c) => c.i), ...evicted]
+    return [
+      ...weightedShuffle(weightedActive),
+      ...circuitProbing.map((c) => c.i),
+      ...circuitCooling.map((c) => c.i),
+      ...evicted,
+    ]
   },
 }
