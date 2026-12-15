@@ -382,7 +382,7 @@ function tripCircuit(rec, c, reason, now, cfg, countTrip) {
   console.log(`auto-health: circuit open ${rec.key} (${reason}) for ${Math.round(cooldown / 1000)}s`)
 }
 
-function recordCircuitFail(rec, reason, now, cfg, immediate) {
+function recordCircuitFail(rec, reason, now, cfg, immediate, rowTime) {
   if (cfg.circuitThreshold <= 0) return
   let c = rec.circuit
   if (!c) {
@@ -398,15 +398,30 @@ function recordCircuitFail(rec, reason, now, cfg, immediate) {
     }
     rec.circuit = c
   }
-  if (c.openUntil > now && c.reason === reason && c.lastFailAt > 0 && now - c.lastFailAt <= CIRCUIT_FAIL_DEDUP_MS) {
+
+  // `rowTime` is the request start time. A row that started before the current trip or probe
+  // belongs to an older request: it must neither decide the in-flight probe's outcome nor add a
+  // trip. Duplicate reports of one failure (which may classify differently, e.g. auth-401 then
+  // upstream-500) therefore never extend the backoff of a seat that is already benched.
+  const gate = Math.max(c.openedAt, c.probeStartedAt)
+  if (gate > 0 && rowTime < gate - PROBE_START_SLACK_MS) return
+
+  if (c.probeStartedAt > 0) {
+    // The probe request itself failed (or a request that started after it did): re-open with
+    // backoff straight away, so the seat is benched again on the very next routing decision.
+    tripCircuit(rec, c, reason, now, cfg, true)
     return
   }
-  const wasOpen = c.openUntil > 0
-  if (!wasOpen && c.lastFailAt > 0 && now - c.lastFailAt > Math.max(cfg.halfLifeMs * 2, cfg.circuitCooldownMs)) {
+
+  // Already benched by an open circuit: the seating order is what enforces demotion, so one more
+  // report of the same failure must not escalate the cooldown.
+  if (c.openUntil > now) return
+
+  if (c.lastFailAt > 0 && now - c.lastFailAt > Math.max(cfg.halfLifeMs * 2, cfg.circuitCooldownMs)) {
     c.fails = 0
     c.trips = 0
   }
-  if (immediate || wasOpen || c.fails + 1 >= cfg.circuitThreshold) {
+  if (immediate || c.fails + 1 >= cfg.circuitThreshold) {
     tripCircuit(rec, c, reason, now, cfg, true)
   } else {
     c.fails++
@@ -530,10 +545,13 @@ function maybeRestoreOnSuccess(rec, rowTime, now, cfg) {
   }
 }
 
-function handleExhaustedFailure(rec, cls, now, cfg) {
+function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   const until = Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now))
   const prev = rec.exhausted
   const wasProbing = !!(prev && prev.probeStartedAt > 0)
+  // A 402 that started before the in-flight probe belongs to an older request: it must not
+  // consume the probe slot or reset the probe window.
+  if (wasProbing && rowTime < prev.probeStartedAt - PROBE_START_SLACK_MS) return
   rec.exhausted = {
     source: 'error',
     reason: cls.reason,
@@ -550,14 +568,15 @@ function handleExhaustedFailure(rec, cls, now, cfg) {
   }
 }
 
-function handleTransientFailure(rec, cls, now, cfg) {
-  if (rec.exhausted && rec.exhausted.probeStartedAt > 0) {
-    rec.exhausted.probeStartedAt = 0
-    rec.exhausted.probeUntil = 0
-    rec.exhausted.until = now + cfg.probeCooldownMs
+function handleTransientFailure(rec, cls, now, cfg, rowTime) {
+  const ex = rec.exhausted
+  if (ex && ex.probeStartedAt > 0 && rowTime >= ex.probeStartedAt - PROBE_START_SLACK_MS) {
+    ex.probeStartedAt = 0
+    ex.probeUntil = 0
+    ex.until = now + cfg.probeCooldownMs
     console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
   }
-  recordCircuitFail(rec, cls.reason, now, cfg, cls.immediate)
+  recordCircuitFail(rec, cls.reason, now, cfg, cls.immediate, rowTime)
 }
 
 // ---------- Usage classification (official usageRow fields) ----------
@@ -662,9 +681,9 @@ export function onUsage(row, options) {
   if (cls.kind === 'ok') {
     maybeRestoreOnSuccess(rec, rowTime, now, cfg)
   } else if (cls.kind === 'exhausted') {
-    handleExhaustedFailure(rec, cls, now, cfg)
+    handleExhaustedFailure(rec, cls, now, cfg, rowTime)
   } else {
-    handleTransientFailure(rec, cls, now, cfg)
+    handleTransientFailure(rec, cls, now, cfg, rowTime)
   }
 
   maybePrune(now, cfg)

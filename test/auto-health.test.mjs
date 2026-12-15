@@ -451,6 +451,69 @@ test('EWMA TTFT speed weighting favors the faster seat', async () => {
   assert.ok(bobFirst / samples > 0.65, `expected bob first >65%, got ${(bobFirst / samples).toFixed(3)}`)
 })
 
+test('duplicate reports of one failure never extend a re-opened circuit, whatever their reason', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 200, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  // One attempt, reported twice with two different classifications.
+  const t0 = Date.now()
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401, time: t0 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 500, time: t0 + 5 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+
+  // The 200ms cooldown is counted once, from the trip: alice is probing, not benched twice as long.
+  await sleep(230)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('a failed half-open probe keeps the seat behind healthy seats', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe slot
+
+  // The probe answered 502: the seat is benched again and never ordered ahead of a healthy seat.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502 }), opts)
+  for (let i = 0; i < 200; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+})
+
+test('a stale failure row cannot decide the in-flight probe outcome', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const probeAt = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // A request that started long before the probe fails: it must not consume the probe slot.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502, time: probeAt - 10_000 }), opts)
+  for (let i = 0; i < 5; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+
+  // The probe request's own 200 still closes the circuit.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
 test('strategy always returns a valid permutation, including unknown seat shapes', async () => {
   const mod = await fresh()
   const strategy = mod.strategies['weight-health']
