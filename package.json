@@ -37,8 +37,8 @@
     "icon": "./auto-health.svg",
     "middleware": "./auto-health.middleware.js",
     "summary": {
-      "en": "Auto-evict zero-balance / exhausted accounts until credits return, with stall-aware health decay and TTFT-weighted routing",
-      "zh": "无余额/无积分/额度耗尽自动踢出路由直到恢复积分，融合断流分级健康衰减与首字延迟加权路由"
+      "en": "Per-seat health routing: demote exhausted or failing accounts until they recover, with stall-aware decay, half-open probes and TTFT weighting",
+      "zh": "按座位隔离的健康路由：额度耗尽或故障账号自动降级直到恢复，融合断流衰减、半开试探与首字延迟加权"
     },
     "options": {
       "exhaustedThreshold": 99.5,

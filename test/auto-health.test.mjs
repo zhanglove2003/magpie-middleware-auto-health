@@ -1,357 +1,593 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { onAccount, onResponse, onUsage, strategies } from '../auto-health.middleware.js'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const futureSoon = () => Date.now() + 3600_000
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const middlewareUrl = pathToFileURL(path.join(__dirname, '..', 'auto-health.middleware.js')).href
 
-function sampleFirst(seats, n = 2000) {
-  const counts = new Array(seats.length).fill(0)
-  for (let i = 0; i < n; i++) {
-    const order = strategies['weight-health']({}, seats)
-    assert.equal(order.length, seats.length)
-    assert.equal(new Set(order).size, seats.length)
-    counts[order[0]]++
+let instanceSeq = 0
+// Each query string forces a brand-new module instance, simulating Magpie's isolated runtimes.
+const fresh = () => import(`${middlewareUrl}?instance=${++instanceSeq}`)
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function seat(provider, opts = {}) {
+  return {
+    key: opts.key ?? provider,
+    account: opts.account ?? false,
+    known: opts.known ?? false,
+    learns: opts.learns ?? false,
+    used: opts.used ?? 0,
+    soon: opts.soon ?? [],
+    weight: opts.weight ?? 1,
+    resting: opts.resting ?? false,
+    tokens: opts.tokens ?? 0,
   }
-  return counts.map((c) => c / n)
 }
 
-test('evicts known exhausted seat and restores automatically when credits return', () => {
-  const soon = futureSoon()
-  const exhaustedSeats = [
-    { key: 'workbuddy/deepseek-v4.1-flash', weight: 5, known: true, used: 100, soon, account: { ref: 'acc-wb-1', provider: 'workbuddy' } },
-    { key: 'workbuddy-ai/deepseek-v4.1-flash-sg', weight: 5, known: true, used: 25, soon, account: { ref: 'acc-wbai-1', provider: 'workbuddy-ai' } },
-  ]
-
-  const order = strategies['weight-health']({}, exhaustedSeats)
-  assert.deepEqual(order, [1, 0])
-  assert.deepEqual(onAccount({ ref: 'acc-wb-1', provider: 'workbuddy', model: 'deepseek-v4.1-flash' }, {}), { skip: true })
-  assert.equal(onAccount({ ref: 'acc-wbai-1', provider: 'workbuddy-ai', model: 'deepseek-v4.1-flash-sg' }, {}), undefined)
-
-  // Credits restored after check-in / reset
-  const restoredSeats = [
-    { key: 'workbuddy/deepseek-v4.1-flash', weight: 5, known: true, used: 40, soon, account: { ref: 'acc-wb-1', provider: 'workbuddy' } },
-    { key: 'workbuddy-ai/deepseek-v4.1-flash-sg', weight: 5, known: true, used: 25, soon, account: { ref: 'acc-wbai-1', provider: 'workbuddy-ai' } },
-  ]
-  strategies['weight-health']({}, restoredSeats)
-  assert.equal(onAccount({ ref: 'acc-wb-1', provider: 'workbuddy', model: 'deepseek-v4.1-flash' }, {}), undefined)
-})
-
-test('evicts on 402 / Chinese balance errors, isolates unmanaged providers, and restores on 200', () => {
-  const seats = [
-    { key: 'trae-cn/deepseek-v4.1-flash-max', weight: 3, known: false, account: { ref: 'acc-trae-1', provider: 'trae-cn' } },
-    { key: 'wol/deepseek-v4.1-flash', weight: 2, known: false, account: { ref: 'acc-wol-1', provider: 'wol' } },
-  ]
-  strategies['weight-health']({}, seats)
-
-  onResponse(
-    { error: { message: '账户余额不足，请充值' } },
-    { status: 403, account: { ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' } }
-  )
-  assert.deepEqual(onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, {}), { skip: true })
-  assert.equal(onAccount({ ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' }, {}), undefined)
-
-  // Unmanaged provider outside weight-health group must never be skipped
-  onResponse(
-    { error: 'insufficient_quota' },
-    { status: 402, account: { ref: 'acc-ext-1', provider: 'ext-direct', model: 'claude' } }
-  )
-  assert.equal(onAccount({ ref: 'acc-ext-1', provider: 'ext-direct', model: 'claude' }, {}), undefined)
-
-  // Total exhaustion -> Fail Fast (all skipped)
-  onResponse(
-    { error: 'insufficient_quota' },
-    { status: 402, account: { ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' } }
-  )
-  assert.deepEqual(onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, {}), { skip: true })
-  assert.deepEqual(onAccount({ ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' }, {}), { skip: true })
-
-  // Successful probe restores immediately
-  onUsage({ provider: 'trae-cn', model: 'deepseek-v4.1-flash-max', status: 200, ms: 2000, out: 120, account: { ref: 'acc-trae-1' } })
-  assert.equal(onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, {}), undefined)
-})
-
-test('ignores 400 and short 499, isolates workbuddy from workbuddy-ai, penalizes empty 200, and recovers on valid 200', () => {
-  const seats = [
-    { key: 'alpha/model-a', weight: 5 },
-    { key: 'alpha-pro/model-a', weight: 5 },
-    { key: 'beta/model-fast', weight: 3 },
-    { key: 'beta/model-slow', weight: 3 },
-  ]
-
-  for (let i = 0; i < 4; i++) {
-    onUsage({ provider: 'alpha', model: 'model-a', status: 400, ms: 150, out: 0 })
-    onUsage({ provider: 'alpha', model: 'model-a', status: 499, ms: 700, out: 0 })
+// Mirrors the official usageRow shape (provider/providerAccount/providerKeyId/output/reasoning/time/rejected).
+function row(opts = {}) {
+  const out = {
+    time: opts.time ?? Date.now(),
+    operation: 'chat',
+    agent: 'test',
+    provider: opts.provider ?? 'workbuddy',
+    providerKeyName: 'k',
+    callerKeyId: 'caller',
+    callerKeyName: 'caller',
+    model: opts.model ?? 'model-a',
+    requested: opts.model ?? 'model-a',
+    served: opts.model ?? 'model-a',
+    input: 10,
+    output: opts.output ?? 10,
+    cacheRead: 0,
+    cacheWrite: 0,
+    reasoning: opts.reasoning ?? 0,
+    ms: opts.ms ?? 100,
+    ttftMs: opts.ttftMs ?? 50,
+    status: opts.status ?? 200,
+    errType: '',
+    kind: 'chat',
+    rejected: opts.rejected ?? false,
+    tries: 1,
+    cost: 0,
   }
-  let rates = sampleFirst(seats)
-  assert.ok(rates[0] > 0.22 && rates[1] > 0.22, '400 and short 499 should not penalize')
+  if (opts.account !== undefined) out.providerAccount = opts.account
+  if (opts.keyId !== undefined) out.providerKeyId = opts.keyId
+  return out
+}
 
-  // Stall 499 on alpha must not affect alpha-pro
-  for (let i = 0; i < 3; i++) {
-    onUsage({ provider: 'alpha', model: 'model-a', status: 499, ms: 14800, out: 0 })
+function assertPermutation(order, n) {
+  assert.equal(order.length, n)
+  assert.equal(new Set(order).size, n)
+  for (const v of order) {
+    assert.ok(Number.isInteger(v), `not an integer: ${v}`)
+    assert.ok(v >= 0 && v < n, `out of range: ${v}`)
   }
-  rates = sampleFirst(seats)
-  assert.ok(rates[0] < 0.05, 'stalled alpha should be penalized')
-  assert.ok(rates[1] > 0.35, 'alpha-pro must remain isolated from alpha')
+}
 
-  // Valid 200s recover alpha rapidly
-  for (let i = 0; i < 3; i++) {
-    onUsage({ provider: 'alpha', model: 'model-a', status: 200, ms: 2400, ttft_ms: 2000, out: 300 })
-  }
-  rates = sampleFirst(seats)
-  assert.ok(rates[0] > 0.22, 'alpha should recover after 200s')
-
-  // Empty 200 penalizes only the affected model
-  for (let i = 0; i < 3; i++) {
-    onUsage({ provider: 'beta', model: 'model-slow', status: 200, ms: 4000, out: 0, reasoning: 0 })
-  }
-  rates = sampleFirst(seats)
-  assert.ok(rates[3] < rates[2] * 0.5, 'empty-200 model should drop well below sibling model')
-})
-
-test('circuit breaker trips after 2 consecutive stalls (even on known-quota accounts), breaks session affinity, probes after cooldown, and recovers on 200', async () => {
-  const soon = futureSoon()
-  const seats = [
-    { key: 'cb-trae/deepseek-max', weight: 5, known: true, used: 20, soon, account: { ref: 'acc-cb-1', provider: 'cb-trae' } },
-    { key: 'cb-wb/deepseek-sg', weight: 2, known: true, used: 30, soon, account: { ref: 'acc-cb-2', provider: 'cb-wb' } },
-  ]
-  const opts = { circuitThreshold: 2, circuitCooldownMs: 60 }
-  strategies['weight-health']({}, seats, opts)
-
-  // 1st stall does NOT trip circuit yet (preserves prompt cache on single glitch)
-  onUsage({ provider: 'cb-trae', model: 'deepseek-max', status: 499, ms: 21000, out: 0 }, opts)
-  assert.equal(
-    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
-    undefined
-  )
-
-  // 2nd consecutive stall trips circuit -> onAccount returns skip:true even with known quota
-  onUsage({ provider: 'cb-trae', model: 'deepseek-max', status: 499, ms: 22000, out: 0 }, opts)
-  assert.deepEqual(
-    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
-    { skip: true }
-  )
-  // Healthy sibling stays active and is ranked first
-  assert.deepEqual(strategies['weight-health']({}, seats, opts), [1, 0])
-  assert.equal(
-    onAccount({ ref: 'acc-cb-2', provider: 'cb-wb', model: 'deepseek-sg', known: true, used: 30 }, { options: opts }),
-    undefined
-  )
-
-  // After cooldown, only 1 half-open probe is allowed; concurrent 2nd call still skips
-  await new Promise((r) => setTimeout(r, 80))
-  assert.equal(
-    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
-    undefined
-  )
-  assert.deepEqual(
-    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
-    { skip: true }
-  )
-
-  // Probe succeeds -> circuit closes immediately
-  onUsage({ provider: 'cb-trae', model: 'deepseek-max', status: 200, ms: 3000, ttft_ms: 1200, out: 200 }, opts)
-  assert.equal(
-    onAccount({ ref: 'acc-cb-1', provider: 'cb-trae', model: 'deepseek-max', known: true, used: 20 }, { options: opts }),
-    undefined
-  )
-})
-
-test('when all non-exhausted seats are circuit-open, unlocks the earliest-expiring seat instead of deadlocking', () => {
-  const seats = [
-    { key: 'pool-a/m1', weight: 3, account: { ref: 'acc-pa', provider: 'pool-a' } },
-    { key: 'pool-b/m1', weight: 3, account: { ref: 'acc-pb', provider: 'pool-b' } },
-  ]
-  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000 }
-  strategies['weight-health']({}, seats, opts)
-
-  // Trip both
-  onUsage({ provider: 'pool-a', model: 'm1', status: 502, ms: 5000, out: 0 }, opts)
-  onUsage({ provider: 'pool-a', model: 'm1', status: 502, ms: 5000, out: 0 }, opts)
-  onUsage({ provider: 'pool-b', model: 'm1', status: 502, ms: 5000, out: 0 }, opts)
-  onUsage({ provider: 'pool-b', model: 'm1', status: 502, ms: 5000, out: 0 }, opts)
-
-  // Strategy unlocks earliest-expiring (index 0) and places it first
-  const order = strategies['weight-health']({}, seats, opts)
-  assert.equal(order[0], 0)
-  assert.equal(onAccount({ ref: 'acc-pa', provider: 'pool-a', model: 'm1' }, { options: opts }), undefined)
-  assert.deepEqual(onAccount({ ref: 'acc-pb', provider: 'pool-b', model: 'm1' }, { options: opts }), { skip: true })
-})
-
-import { events, onEvent } from '../auto-health.middleware.js'
-
-test('trips circuit immediately on deterministic 401/403 auth errors', () => {
-  const seats = [
-    { key: 'auth-p1/m1', weight: 5, account: { ref: 'acc-auth-1', provider: 'auth-p1' } },
-    { key: 'auth-p2/m1', weight: 5, account: { ref: 'acc-auth-2', provider: 'auth-p2' } },
-  ]
-  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000 }
-  strategies['weight-health']({}, seats, opts)
-
-  onResponse({ error: 'invalid_api_key' }, { status: 401, account: { ref: 'acc-auth-1', provider: 'auth-p1', model: 'm1' } })
-  assert.deepEqual(
-    onAccount({ ref: 'acc-auth-1', provider: 'auth-p1', model: 'm1' }, { options: opts }),
-    { skip: true }
-  )
-  assert.deepEqual(strategies['weight-health']({}, seats, opts), [1, 0])
-})
-
-test('onEvent detects SSE quota errors and evicts immediately', () => {
-  assert.ok(Array.isArray(events) && events.includes('error'))
-  const seats = [
-    { key: 'sse-p1/m1', weight: 4, account: { ref: 'acc-sse-1', provider: 'sse-p1' } },
-    { key: 'sse-p2/m1', weight: 4, account: { ref: 'acc-sse-2', provider: 'sse-p2' } },
-  ]
-  strategies['weight-health']({}, seats)
-
-  onEvent(
-    { type: 'error', error: { message: '当前账户积分已用完，请充值' } },
-    { account: { ref: 'acc-sse-1', provider: 'sse-p1', model: 'm1' } }
-  )
-  assert.deepEqual(
-    onAccount({ ref: 'acc-sse-1', provider: 'sse-p1', model: 'm1' }, {}),
-    { skip: true }
-  )
-  assert.equal(
-    onAccount({ ref: 'acc-sse-2', provider: 'sse-p2', model: 'm1' }, {}),
-    undefined
-  )
-})
-
-test('reads camelCase ttftMs and heavily deprioritizes sluggish seats', () => {
-  const seats = [
-    { key: 'spd-fast/m1', weight: 3 },
-    { key: 'spd-slow/m1', weight: 3 },
-  ]
-  const opts = { ttftBaseMs: 2000 }
-  for (let i = 0; i < 4; i++) {
-    onUsage({ provider: 'spd-fast', model: 'm1', status: 200, ms: 2000, ttftMs: 500, out: 100 }, opts)
-    onUsage({ provider: 'spd-slow', model: 'm1', status: 200, ms: 16000, ttftMs: 14000, out: 100 }, opts)
-  }
-  const counts = [0, 0]
-  for (let i = 0; i < 1000; i++) {
-    const order = strategies['weight-health']({}, seats, opts)
+function firstCount(strategy, seats, n = 100) {
+  const counts = new Array(seats.length).fill(0)
+  for (let i = 0; i < n; i++) {
+    const order = strategy({}, seats)
+    assertPermutation(order, seats.length)
     counts[order[0]]++
   }
-  assert.ok(counts[0] > 900, `expected fast seat to win >90% of picks, got ${counts[0]}/1000`)
+  return counts
+}
+
+test('exports only strategy-runtime hooks (no request-runtime hooks)', async () => {
+  const mod = await fresh()
+  assert.deepEqual(Object.keys(mod).sort(), ['onUsage', 'strategies'])
+  assert.equal(typeof mod.onUsage, 'function')
+  assert.equal(typeof mod.strategies['weight-health'], 'function')
 })
 
-test('half-open probing seats rank after healthy seats and before cooling seats', async () => {
+test('strategy and onUsage share state within one instance; separate instances are isolated', async () => {
+  const a = await fresh()
+  const b = await fresh()
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000, probeCooldownMs: 60_000 }
   const seats = [
-    { key: 'mix-h/m1', weight: 3, account: { ref: 'acc-mix-h', provider: 'mix-h' } },
-    { key: 'mix-p/m1', weight: 3, account: { ref: 'acc-mix-p', provider: 'mix-p' } },
-    { key: 'mix-c/m1', weight: 3, account: { ref: 'acc-mix-c', provider: 'mix-c' } },
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 5 }),
   ]
-  const shortOpts = { circuitThreshold: 2, circuitCooldownMs: 60 }
-  const longOpts = { circuitThreshold: 2, circuitCooldownMs: 600_000 }
-  strategies['weight-health']({}, seats, longOpts)
+  a.strategies['weight-health']({}, seats, opts)
+  b.strategies['weight-health']({}, seats, opts)
 
-  // Trip seat 1 with a short cooldown and seat 2 with a long one
-  onUsage({ provider: 'mix-p', model: 'm1', status: 499, ms: 21000, out: 0 }, shortOpts)
-  onUsage({ provider: 'mix-p', model: 'm1', status: 499, ms: 21000, out: 0 }, shortOpts)
-  onUsage({ provider: 'mix-c', model: 'm1', status: 499, ms: 21000, out: 0 }, longOpts)
-  onUsage({ provider: 'mix-c', model: 'm1', status: 499, ms: 21000, out: 0 }, longOpts)
+  // State written by onUsage is visible to the strategy in the same runtime.
+  a.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  assert.deepEqual(a.strategies['weight-health']({}, seats, opts), [1, 0])
 
-  // Wait for seat 1's cooldown to elapse, then admit its single half-open probe
-  await new Promise((r) => setTimeout(r, 90))
-  assert.equal(
-    onAccount({ ref: 'acc-mix-p', provider: 'mix-p', model: 'm1', known: true, used: 10 }, { options: longOpts }),
-    undefined
-  )
-
-  // Healthy first, then the in-flight probe, then the still-cooling seat
-  assert.deepEqual(strategies['weight-health']({}, seats, longOpts), [0, 1, 2])
-  // A concurrent request to the probing seat is still skipped
-  assert.deepEqual(
-    onAccount({ ref: 'acc-mix-p', provider: 'mix-p', model: 'm1', known: true, used: 10 }, { options: longOpts }),
-    { skip: true }
-  )
-})
-
-test('does not unlock cooling seats while a half-open probe is in flight', async () => {
-  const seats = [
-    { key: 'npu-p/m1', weight: 3, account: { ref: 'acc-npu-p', provider: 'npu-p' } },
-    { key: 'npu-c/m1', weight: 3, account: { ref: 'acc-npu-c', provider: 'npu-c' } },
-  ]
-  const shortOpts = { circuitThreshold: 2, circuitCooldownMs: 60 }
-  const longOpts = { circuitThreshold: 2, circuitCooldownMs: 600_000 }
-  strategies['weight-health']({}, seats, longOpts)
-
-  onUsage({ provider: 'npu-p', model: 'm1', status: 499, ms: 21000, out: 0 }, shortOpts)
-  onUsage({ provider: 'npu-p', model: 'm1', status: 499, ms: 21000, out: 0 }, shortOpts)
-  onUsage({ provider: 'npu-c', model: 'm1', status: 499, ms: 21000, out: 0 }, longOpts)
-  onUsage({ provider: 'npu-c', model: 'm1', status: 499, ms: 21000, out: 0 }, longOpts)
-
-  await new Promise((r) => setTimeout(r, 90))
-  // Seat 0 cooldown elapsed -> admit its probe (now in-flight probing)
-  assert.equal(
-    onAccount({ ref: 'acc-npu-p', provider: 'npu-p', model: 'm1', known: true, used: 10 }, { options: longOpts }),
-    undefined
-  )
-
-  // Only probing (0) + cooling (1) remain: probing goes first, cooling is NOT unlocked
-  for (let i = 0; i < 5; i++) {
-    assert.deepEqual(strategies['weight-health']({}, seats, longOpts), [0, 1])
+  // A second module instance (another Magpie runtime) never sees instance a's state.
+  let aFirstInB = 0
+  for (let i = 0; i < 100; i++) {
+    const order = b.strategies['weight-health']({}, seats, opts)
+    assertPermutation(order, 2)
+    if (order[0] === 0) aFirstInB++
   }
-  assert.deepEqual(
-    onAccount({ ref: 'acc-npu-c', provider: 'npu-c', model: 'm1', known: true, used: 10 }, { options: longOpts }),
-    { skip: true }
-  )
+  assert.ok(aFirstInB > 0, 'isolated instance must not inherit circuit state from another instance')
 })
 
-test('onEvent evicts on structured billing codes, Chinese arrears messages, and status 402', () => {
+test('402 on official providerAccount isolates the exact account', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 60_000 }
   const seats = [
-    { key: 'sse2-a/m1', weight: 4, account: { ref: 'acc-sse2-a', provider: 'sse2-a' } },
-    { key: 'sse2-b/m1', weight: 4, account: { ref: 'acc-sse2-b', provider: 'sse2-b' } },
-    { key: 'sse2-c/m1', weight: 4, account: { ref: 'acc-sse2-c', provider: 'sse2-c' } },
+    seat('sub', { key: 'sub@acct@alice@example.com', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@bob@example.com', account: true, weight: 5 }),
   ]
-  strategies['weight-health']({}, seats)
-
-  onEvent(
-    { type: 'error', error: { code: 'insufficient_quota', message: 'You exceeded your current quota' } },
-    { account: { ref: 'acc-sse2-a', provider: 'sse2-a', model: 'm1' } }
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(
+    row({ provider: 'sub', account: 'acct@alice@example.com', status: 402 }),
+    opts
   )
-  onEvent(
-    { type: 'error', error: { message: '账户欠费，请充值后继续使用' } },
-    { account: { ref: 'acc-sse2-b', provider: 'sse2-b', model: 'm1' } }
-  )
-  onEvent(
-    { type: 'error', error: { status: 402, message: 'payment required' } },
-    { account: { ref: 'acc-sse2-c', provider: 'sse2-c', model: 'm1' } }
-  )
-
-  assert.deepEqual(onAccount({ ref: 'acc-sse2-a', provider: 'sse2-a', model: 'm1' }, {}), { skip: true })
-  assert.deepEqual(onAccount({ ref: 'acc-sse2-b', provider: 'sse2-b', model: 'm1' }, {}), { skip: true })
-  assert.deepEqual(onAccount({ ref: 'acc-sse2-c', provider: 'sse2-c', model: 'm1' }, {}), { skip: true })
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
 })
 
-test('onEvent ignores non-billing SSE errors such as rate limits and invalid requests', () => {
+test('own-account plain seat is matched from official providerAccount', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 60_000 }
   const seats = [
-    { key: 'sse3-a/m1', weight: 4, account: { ref: 'acc-sse3-a', provider: 'sse3-a' } },
-    { key: 'sse3-b/m1', weight: 4, account: { ref: 'acc-sse3-b', provider: 'sse3-b' } },
-    { key: 'sse3-c/m1', weight: 4, account: { ref: 'acc-sse3-c', provider: 'sse3-c' } },
+    seat('sub', { key: 'sub', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@other@x', account: true, weight: 5 }),
   ]
-  strategies['weight-health']({}, seats)
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'owner@x', status: 402 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+})
 
-  // Throttling class must never evict even when the message mentions quota
-  onEvent(
-    { type: 'error', error: { type: 'rate_limit_error', message: 'TPM quota exceeded, retry after 5s' } },
-    { account: { ref: 'acc-sse3-a', provider: 'sse3-a', model: 'm1' } }
-  )
-  // Client validation error mentioning "balance" must not evict
-  onEvent(
-    {
-      type: 'error',
-      error: { type: 'invalid_request_error', message: 'Invalid parameter: balance is required', param: 'balance' },
-    },
-    { account: { ref: 'acc-sse3-b', provider: 'sse3-b', model: 'm1' } }
-  )
-  // Transient throttle wording without a structured type/code must not evict
-  onEvent(
-    { type: 'error', error: { message: 'TPM quota exceeded, retry after 5s' } },
-    { account: { ref: 'acc-sse3-c', provider: 'sse3-c', model: 'm1' } }
-  )
+test('providerKeyId maps multi-key seats case-insensitively and single-key plain seats', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 60_000 }
 
-  assert.equal(onAccount({ ref: 'acc-sse3-a', provider: 'sse3-a', model: 'm1' }, {}), undefined)
-  assert.equal(onAccount({ ref: 'acc-sse3-b', provider: 'sse3-b', model: 'm1' }, {}), undefined)
-  assert.equal(onAccount({ ref: 'acc-sse3-c', provider: 'sse3-c', model: 'm1' }, {}), undefined)
+  const multi = [
+    seat('api', { key: 'api#KeyA', account: false, weight: 5 }),
+    seat('api', { key: 'api#KeyB', account: false, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, multi, opts)
+  mod.onUsage(row({ provider: 'api', keyId: 'keya', status: 402 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, multi, opts), [1, 0])
+
+  const single = [
+    seat('solo', { key: 'solo', account: false, weight: 5 }),
+    seat('other', { key: 'other', account: false, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, single, opts)
+  mod.onUsage(row({ provider: 'solo', keyId: 'onlykey', status: 402 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, single, opts), [1, 0])
+})
+
+test('same account name on different providers stays isolated', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 60_000 }
+  const seats = [
+    seat('p1', { key: 'p1@shared@x', account: true, weight: 5 }),
+    seat('p2', { key: 'p2@shared@x', account: true, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'p1', account: 'shared@x', status: 402 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+})
+
+test('gateway-rejected usage rows are ignored', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  // Trip bob immediately, then let its circuit become eligible for the half-open probe.
+  mod.onUsage(row({ provider: 'sub', account: 'bob@x', status: 401 }), opts)
+  await sleep(70)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // bob chosen for probe
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // bob now waiting
+
+  // A rejected 402 must not demote alice (otherwise alice moves to blockedCooling: [1, 0]).
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, rejected: true }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('empty 200 detection uses official output/reasoning fields', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  // Reasoning-only output is a valid completion, not an empty 200.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, output: 0, reasoning: 50 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, output: 0, reasoning: 50 }), opts)
+  const counts = firstCount(mod.strategies['weight-health'], seats, 100)
+  assert.ok(counts[0] > 0, 'reasoning-only 200 must not trip the circuit')
+
+  // Two truly empty 200 rows trip the circuit (circuitThreshold=2).
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, output: 0, reasoning: 0 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, output: 0, reasoning: 0 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+})
+
+test('client-error statuses and short 499 cancellations are ignored; stalled 499 trips', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 60_000, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 499, ms: 100, output: 0 }), opts)
+  for (const status of [400, 404, 422]) {
+    mod.onUsage(row({ provider: 'sub', account: 'alice@x', status }), opts)
+  }
+  let counts = firstCount(mod.strategies['weight-health'], seats, 100)
+  assert.ok(counts[0] > 0, 'ignored statuses must not penalize or trip alice')
+
+  // A long 499 with no output is a stalled request and counts as a failure.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 499, ms: 3000, output: 0 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+})
+
+test('a healthy account success does not reset another account failure count', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 500 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'bob@x', status: 200, output: 10 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 500 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+})
+
+test('duplicate auth failures for the same trip do not double the backoff', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const t0 = Date.now()
+  // Still a single trip: cooldown 40ms elapsed, so alice is promoted as the probe.
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 50 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('circuit half-open probe is restored only by a matching 200, not late/stale rows', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // Parallel request started after probe, and stale request started long before probe.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 500 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 10_000 }), opts)
+  // Probe is still in flight: bob (active) is ordered before waiting alice.
+  for (let i = 0; i < 5; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+
+  // The probe request's own row restores the circuit.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('402 exhaustion probe is restored only by a matching 200; other rows do not restore it', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 50, circuitCooldownMs: 60_000, circuitThreshold: 2 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402 }), opts)
+  await sleep(80)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 500 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 10_000 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'bob@x', status: 200 }), opts)
+  for (let i = 0; i < 5; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('failed probe re-benches the seat and extends cooldown', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 50, circuitCooldownMs: 60_000, circuitThreshold: 2 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402 }), opts)
+  await sleep(80)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // Probe fails with a transient error: cooldown restarts from now.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 500 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+
+  await sleep(80)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe again
+
+  // Probe fails with 402: re-benched with a fresh cooldown window.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+})
+
+test('when every seat is cooling, fail-open promotes the earliest-due seat', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 200, circuitCooldownMs: 60_000, circuitThreshold: 2 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  mod.onUsage(row({ provider: 'sub', account: 'bob@x', status: 402 }), opts)
+  await sleep(30)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402 }), opts)
+  // Bob's cooldown ends earlier, so bob (index 1) is promoted for the probe.
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+})
+
+test('single-candidate usage rows are adopted onto the plain own-account seat', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 50, circuitCooldownMs: 60_000, circuitThreshold: 2 }
+  const seats = [
+    seat('solo', { key: 'solo', account: true, weight: 1e9 }),
+    seat('other', { key: 'other', account: false, weight: 1 }),
+  ]
+
+  // Usage row arrives before the strategy ever saw the seats (canonical key).
+  mod.onUsage(row({ provider: 'solo', account: 'me@x', status: 402 }), opts)
+  // When the plain seat is finally observed, the canonical record is adopted.
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+
+  await sleep(80)
+  mod.onUsage(row({ provider: 'solo', account: 'me@x', status: 200 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('host quota eviction is authoritative and clears when credits return', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 60_000 }
+  const future = Date.now() + 3_600_000
+  const exhausted = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9, known: true, used: 100, soon: [future] }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1, known: true, used: 10, soon: [future] }),
+  ]
+  mod.strategies['weight-health']({}, exhausted, opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, exhausted, opts), [1, 0])
+
+  // A 200 usage row cannot override host-reported quota exhaustion.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, exhausted, opts), [1, 0])
+
+  // Fresh quota below threshold restores the seat.
+  const restored = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9, known: true, used: 40, soon: [future] }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1, known: true, used: 10, soon: [future] }),
+  ]
+  assert.deepEqual(mod.strategies['weight-health']({}, restored, opts), [0, 1])
+})
+
+test('resting seat with unknown quota is evicted; soon ordering picks earliest renewal', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 50 }
+  const now = Date.now()
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9, known: false, resting: true }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1, known: true, used: 10 }),
+  ]
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  // Usage 200 does not clear host resting state.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+
+  await sleep(80)
+  // Host-reported resting state is authoritative: it is not probed away by usage rows or time.
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+
+  // Once the host reports the seat no longer resting, it is restored.
+  const awake = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9, known: true, used: 5, resting: false }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1, known: true, used: 10 }),
+  ]
+  assert.deepEqual(mod.strategies['weight-health']({}, awake, opts), [0, 1])
+
+  const quotaSeats = [
+    seat('q', { key: 'q@alice@x', account: true, weight: 5, known: true, used: 100, soon: [now + 5000, now + 3_600_000] }),
+    seat('q', { key: 'q@bob@x', account: true, weight: 5, known: true, used: 100, soon: [now + 5000] }),
+  ]
+  // Both blocked by host quota; bob's max renewal is earlier, so bob is promoted first.
+  assert.deepEqual(mod.strategies['weight-health']({}, quotaSeats, opts), [1, 0])
+})
+
+test('EWMA TTFT speed weighting favors the faster seat', async () => {
+  const mod = await fresh()
+  const opts = { ttftBaseMs: 4000, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  for (let i = 0; i < 4; i++) {
+    mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, ttftMs: 20_000, ms: 20_100 }), opts)
+    mod.onUsage(row({ provider: 'sub', account: 'bob@x', status: 200, ttftMs: 500, ms: 600 }), opts)
+  }
+  let bobFirst = 0
+  const samples = 1500
+  for (let i = 0; i < samples; i++) {
+    const order = mod.strategies['weight-health']({}, seats, opts)
+    assertPermutation(order, 2)
+    if (order[0] === 1) bobFirst++
+  }
+  assert.ok(bobFirst / samples > 0.65, `expected bob first >65%, got ${(bobFirst / samples).toFixed(3)}`)
+})
+
+test('duplicate reports of one failure never extend a re-opened circuit, whatever their reason', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 200, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  // One attempt, reported twice with two different classifications.
+  const t0 = Date.now()
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401, time: t0 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 500, time: t0 + 5 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+
+  // The 200ms cooldown is counted once, from the trip: alice is probing, not benched twice as long.
+  await sleep(230)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('a failed half-open probe keeps the seat behind healthy seats', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe slot
+
+  // The probe answered 502: the seat is benched again and never ordered ahead of a healthy seat.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502 }), opts)
+  for (let i = 0; i < 200; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+})
+
+test('a stale failure row cannot decide the in-flight probe outcome', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const probeAt = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // A request that started long before the probe fails: it must not consume the probe slot.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502, time: probeAt - 10_000 }), opts)
+  for (let i = 0; i < 5; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+
+  // The probe request's own 200 still closes the circuit.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('a first failure below the circuit threshold stays in the weighted pool', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  // One 502 is below circuitThreshold: alice is penalized but still a normal candidate.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502 }), opts)
+  let aliceFirst = 0
+  for (let i = 0; i < 400; i++) {
+    const order = mod.strategies['weight-health']({}, seats, opts)
+    assertPermutation(order, 2)
+    if (order[0] === 0) aliceFirst++
+  }
+  assert.ok(aliceFirst > 0, 'a below-threshold seat must not be forced to the front as a probe')
+  assert.ok(aliceFirst < 400, 'a below-threshold seat must not always win the top slot')
+})
+
+test('a stale 402 during a circuit probe does not extend its cooldown', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const probeAt = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // An older request answers 402 while the circuit probe is in flight.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, time: probeAt - 10_000 }), opts)
+  // The probe's own 200 must still be able to close the circuit.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('a concurrent failure after the probe started does not decide the probe', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const probeAt = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // A parallel request started after the probe fails: it is not the probe and must not trip again.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502, time: probeAt + 1_000 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('strategy always returns a valid permutation, including unknown seat shapes', async () => {
+  const mod = await fresh()
+  const strategy = mod.strategies['weight-health']
+  assert.deepEqual(strategy({}, []), [])
+
+  const seats = [
+    {},
+    { key: null },
+    seat('p', { key: 'p#K', account: false, weight: 2 }),
+    seat('p', { key: 'p#J', account: false, weight: 2 }),
+    seat('q', { key: 'q', account: true, weight: 1 }),
+  ]
+  for (let i = 0; i < 200; i++) {
+    assertPermutation(strategy({}, seats), seats.length)
+  }
+  assert.deepEqual(strategy({}, [seat('only', { key: 'only' })]), [0])
 })
