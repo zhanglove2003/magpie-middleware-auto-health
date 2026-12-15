@@ -407,9 +407,10 @@ function recordCircuitFail(rec, reason, now, cfg, immediate, rowTime) {
   if (gate > 0 && rowTime < gate - PROBE_START_SLACK_MS) return
 
   if (c.probeStartedAt > 0) {
-    // The probe request itself failed (or a request that started after it did): re-open with
-    // backoff straight away, so the seat is benched again on the very next routing decision.
-    tripCircuit(rec, c, reason, now, cfg, true)
+    // Only the probe request's own row may decide the probe. A concurrent request that started
+    // after the probe window is a different request and must not escalate the cooldown.
+    const verdict = probeRowVerdict(c.probeStartedAt, c.probeUntil, rowTime, now)
+    if (verdict !== 'other') tripCircuit(rec, c, reason, now, cfg, true)
     return
   }
 
@@ -548,10 +549,19 @@ function maybeRestoreOnSuccess(rec, rowTime, now, cfg) {
 function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   const until = Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now))
   const prev = rec.exhausted
+  const cir = rec.circuit
   const wasProbing = !!(prev && prev.probeStartedAt > 0)
-  // A 402 that started before the in-flight probe belongs to an older request: it must not
-  // consume the probe slot or reset the probe window.
-  if (wasProbing && rowTime < prev.probeStartedAt - PROBE_START_SLACK_MS) return
+  const cirProbing = !!(cir && cir.probeStartedAt > 0)
+  const exVerdict = wasProbing
+    ? probeRowVerdict(prev.probeStartedAt, prev.probeUntil, rowTime, now)
+    : 'none'
+  const cirVerdict = cirProbing
+    ? probeRowVerdict(cir.probeStartedAt, cir.probeUntil, rowTime, now)
+    : 'none'
+  // A 402 that belongs to another request must not decide an in-flight probe: not the
+  // exhaustion probe's slot, and not the circuit probe's cooldown.
+  if (wasProbing && exVerdict === 'other') return
+  if (!wasProbing && cirProbing && cirVerdict === 'other') return
   rec.exhausted = {
     source: 'error',
     reason: cls.reason,
@@ -563,18 +573,21 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   if (!prev || prev.reason !== cls.reason || wasProbing) {
     console.log(`auto-health: exhausted ${rec.key} (${cls.reason}${wasProbing ? ', probe failed' : ''})`)
   }
-  if (rec.circuit && rec.circuit.probeStartedAt > 0) {
-    tripCircuit(rec, rec.circuit, cls.reason, now, cfg, true)
+  if (cirProbing && cirVerdict !== 'other') {
+    tripCircuit(rec, cir, cls.reason, now, cfg, true)
   }
 }
 
 function handleTransientFailure(rec, cls, now, cfg, rowTime) {
   const ex = rec.exhausted
-  if (ex && ex.probeStartedAt > 0 && rowTime >= ex.probeStartedAt - PROBE_START_SLACK_MS) {
-    ex.probeStartedAt = 0
-    ex.probeUntil = 0
-    ex.until = now + cfg.probeCooldownMs
-    console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
+  if (ex && ex.probeStartedAt > 0) {
+    const verdict = probeRowVerdict(ex.probeStartedAt, ex.probeUntil, rowTime, now)
+    if (verdict !== 'other') {
+      ex.probeStartedAt = 0
+      ex.probeUntil = 0
+      ex.until = now + cfg.probeCooldownMs
+      console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
+    }
   }
   recordCircuitFail(rec, cls.reason, now, cfg, cls.immediate, rowTime)
 }
@@ -725,7 +738,10 @@ export const strategies = {
       if (rec.circuit) expireCircuitProbe(rec, rec.circuit, now, cfg)
 
       const hasEx = !!rec.exhausted
-      const hasCir = !!rec.circuit
+      // A circuit record only benches a seat once it has actually tripped. Below the threshold
+      // (fails counted, openUntil still 0) the seat is healthy and must stay in the active pool
+      // instead of being promoted as a probe candidate.
+      const hasCir = !!(rec.circuit && rec.circuit.openUntil > 0)
       if (!hasEx && !hasCir) {
         active.push({ i, seat, ev: evaluateSeat(rec, now, cfg) })
         continue

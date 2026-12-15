@@ -514,6 +514,66 @@ test('a stale failure row cannot decide the in-flight probe outcome', async () =
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
 })
 
+test('a first failure below the circuit threshold stays in the weighted pool', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  // One 502 is below circuitThreshold: alice is penalized but still a normal candidate.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502 }), opts)
+  let aliceFirst = 0
+  for (let i = 0; i < 400; i++) {
+    const order = mod.strategies['weight-health']({}, seats, opts)
+    assertPermutation(order, 2)
+    if (order[0] === 0) aliceFirst++
+  }
+  assert.ok(aliceFirst > 0, 'a below-threshold seat must not be forced to the front as a probe')
+  assert.ok(aliceFirst < 400, 'a below-threshold seat must not always win the top slot')
+})
+
+test('a stale 402 during a circuit probe does not extend its cooldown', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const probeAt = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // An older request answers 402 while the circuit probe is in flight.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, time: probeAt - 10_000 }), opts)
+  // The probe's own 200 must still be able to close the circuit.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('a concurrent failure after the probe started does not decide the probe', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const probeAt = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // A parallel request started after the probe fails: it is not the probe and must not trip again.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502, time: probeAt + 1_000 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
 test('strategy always returns a valid permutation, including unknown seat shapes', async () => {
   const mod = await fresh()
   const strategy = mod.strategies['weight-health']
