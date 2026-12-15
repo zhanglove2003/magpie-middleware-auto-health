@@ -30,6 +30,8 @@ const TTFT_ALPHA = 0.25
 const STALE_TTL_MS = 30 * 60 * 1000
 const MANAGED_TTL_MS = 10 * 60 * 1000
 const PROBE_INFLIGHT_MS = 90 * 1000
+// Same failure reported by multiple hooks (onResponse + onUsage) within this window is counted once.
+const CIRCUIT_FAIL_DEDUP_MS = 1500
 const PRUNE_INTERVAL_MS = 60 * 1000
 const MAX_ERROR_SCAN_CHARS = 2048
 
@@ -109,6 +111,8 @@ function resolveConfig(options) {
   if (Number.isFinite(th) && th > 0 && th <= 100) next.exhaustedThreshold = th
   const cdMin = Number(options.probeCooldownMin)
   if (Number.isFinite(cdMin) && cdMin >= 1) next.probeCooldownMs = cdMin * 60 * 1000
+  const cdMs = Number(options.probeCooldownMs)
+  if (Number.isFinite(cdMs) && cdMs >= 0) next.probeCooldownMs = cdMs
   const hlMin = Number(options.halfLifeMin)
   if (Number.isFinite(hlMin) && hlMin > 0) next.halfLifeMs = hlMin * 60 * 1000
   const hlMs = Number(options.halfLifeMs)
@@ -285,6 +289,15 @@ function findExhaustedRecord(ref, memberKey, provider) {
 
 // ---------- Temporary fault circuit breaker ----------
 function circuitKeysFor(ref, memberKey) {
+  // Account-scoped whenever an account ref is known so one account's failure never benches healthy
+  // siblings on the same provider/model. Fall back to member scope only when ref is absent.
+  if (ref) return [`ref:${ref}`]
+  if (memberKey) return [`mem:${memberKey}`]
+  return []
+}
+
+function circuitLookupKeys(ref, memberKey) {
+  // Lookup honors a member-wide record only when it was created by a ref-less hook call.
   const keys = []
   if (ref) keys.push(`ref:${ref}`)
   if (memberKey) keys.push(`mem:${memberKey}`)
@@ -292,7 +305,7 @@ function circuitKeysFor(ref, memberKey) {
 }
 
 function findActiveCircuit(ref, memberKey) {
-  for (const key of circuitKeysFor(ref, memberKey)) {
+  for (const key of circuitLookupKeys(ref, memberKey)) {
     const rec = circuitMap.get(key)
     if (rec && rec.openUntil > 0) return { key, rec }
   }
@@ -312,6 +325,17 @@ function recordCircuitFail(ref, memberKey, reason, label, now, cfg, immediate = 
     if (!rec) {
       rec = { fails: 0, trips: 0, openUntil: 0, probingUntil: 0, lastFailAt: 0, reason: '', label: label || key }
       circuitMap.set(key, rec)
+    }
+
+    // Deduplicate the same failure reported twice for one request (onResponse then onUsage):
+    // while already cooling down, an identical reason inside the dedup window must not escalate cooldown.
+    if (
+      rec.openUntil > now &&
+      rec.reason === reason &&
+      rec.lastFailAt > 0 &&
+      now - rec.lastFailAt <= CIRCUIT_FAIL_DEDUP_MS
+    ) {
+      continue
     }
 
     const wasOpenOrProbing = rec.openUntil > 0 && (now < rec.openUntil || now <= rec.probingUntil)
@@ -376,17 +400,13 @@ function checkCircuitSkip(ref, memberKey, now) {
   if (now < rec.openUntil) return { skip: true }
   if (now < rec.probingUntil) return { skip: true }
 
-  const probeUntil = now + PROBE_INFLIGHT_MS
-  for (const key of circuitKeysFor(ref, memberKey)) {
-    const r = circuitMap.get(key)
-    if (r && r.openUntil > 0) r.probingUntil = probeUntil
-  }
+  rec.probingUntil = now + PROBE_INFLIGHT_MS
   console.log(`auto-health: circuit half-open probe ${rec.label} (${rec.reason})`)
   return null
 }
 
 function unlockCircuit(ref, memberKey, now) {
-  for (const key of circuitKeysFor(ref, memberKey)) {
+  for (const key of circuitLookupKeys(ref, memberKey)) {
     const r = circuitMap.get(key)
     // Only shorten an active cooldown; never clobber an in-flight half-open probe.
     if (r && r.openUntil > now) r.openUntil = now
@@ -742,16 +762,22 @@ export function onUsage(row, options) {
   }
 
   if (cls.kind === 'ok') {
-    if (ref) clearExhausted(`ref:${ref}`, 'probe-200-ok')
-    if (memberKey) clearExhausted(`mem:${memberKey}`, 'probe-200-ok')
-    if (memberKey) {
+    // Only a 200 that answers an admitted half-open probe restores an evicted account; a late/parallel
+    // 200 from another in-flight request must not clear the eviction before the cooldown probe.
+    if (ref) {
+      const rec = exhaustedMap.get(`ref:${ref}`)
+      if (rec && rec.probingUntil >= now) clearExhausted(`ref:${ref}`, 'probe-200-ok')
+      if (memberKey) {
+        const mrec = exhaustedMap.get(`mem:${memberKey}`)
+        if (mrec && mrec.probingUntil >= now) clearExhausted(`mem:${memberKey}`, 'probe-200-ok')
+      }
+    } else if (memberKey) {
+      const rec = exhaustedMap.get(`mem:${memberKey}`)
+      if (rec && rec.probingUntil >= now) clearExhausted(`mem:${memberKey}`, 'probe-200-ok')
       for (const [r, info] of managedRefs) {
-        if (info.memberKey === memberKey) {
-          const rec = exhaustedMap.get(`ref:${r}`)
-          if (rec && rec.probingUntil >= now) {
-            clearExhausted(`ref:${r}`, 'probe-200-ok')
-          }
-        }
+        if (info.memberKey !== memberKey) continue
+        const rrec = exhaustedMap.get(`ref:${r}`)
+        if (rrec && rrec.probingUntil >= now) clearExhausted(`ref:${r}`, 'probe-200-ok')
       }
     }
     clearCircuit(ref, memberKey, 'recovered-200', now)

@@ -36,37 +36,46 @@ test('evicts known exhausted seat and restores automatically when credits return
   assert.equal(onAccount({ ref: 'acc-wb-1', provider: 'workbuddy', model: 'deepseek-v4.1-flash' }, {}), undefined)
 })
 
-test('evicts on 402 / Chinese balance errors, isolates unmanaged providers, and restores on 200', () => {
+test('evicts on 402 / Chinese balance errors, isolates unmanaged providers, and restores on 200', async () => {
   const seats = [
     { key: 'trae-cn/deepseek-v4.1-flash-max', weight: 3, known: false, account: { ref: 'acc-trae-1', provider: 'trae-cn' } },
     { key: 'wol/deepseek-v4.1-flash', weight: 2, known: false, account: { ref: 'acc-wol-1', provider: 'wol' } },
   ]
+  const opts = { probeCooldownMs: 200 }
   strategies['weight-health']({}, seats)
 
   onResponse(
     { error: { message: '账户余额不足，请充值' } },
-    { status: 403, account: { ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' } }
+    { status: 403, options: opts, account: { ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' } }
   )
-  assert.deepEqual(onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, {}), { skip: true })
-  assert.equal(onAccount({ ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' }, {}), undefined)
+  assert.deepEqual(onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, { options: opts }), { skip: true })
+  assert.equal(onAccount({ ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' }, { options: opts }), undefined)
 
   // Unmanaged provider outside weight-health group must never be skipped
   onResponse(
     { error: 'insufficient_quota' },
-    { status: 402, account: { ref: 'acc-ext-1', provider: 'ext-direct', model: 'claude' } }
+    { status: 402, options: opts, account: { ref: 'acc-ext-1', provider: 'ext-direct', model: 'claude' } }
   )
-  assert.equal(onAccount({ ref: 'acc-ext-1', provider: 'ext-direct', model: 'claude' }, {}), undefined)
+  assert.equal(onAccount({ ref: 'acc-ext-1', provider: 'ext-direct', model: 'claude' }, { options: opts }), undefined)
 
   // Total exhaustion -> Fail Fast (all skipped)
   onResponse(
     { error: 'insufficient_quota' },
-    { status: 402, account: { ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' } }
+    { status: 402, options: opts, account: { ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' } }
   )
-  assert.deepEqual(onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, {}), { skip: true })
-  assert.deepEqual(onAccount({ ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' }, {}), { skip: true })
+  assert.deepEqual(onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, { options: opts }), { skip: true })
+  assert.deepEqual(onAccount({ ref: 'acc-wol-1', provider: 'wol', model: 'deepseek-v4.1-flash' }, { options: opts }), { skip: true })
 
   // Successful probe restores immediately
-  onUsage({ provider: 'trae-cn', model: 'deepseek-v4.1-flash-max', status: 200, ms: 2000, out: 120, account: { ref: 'acc-trae-1' } })
+  await new Promise((r) => setTimeout(r, 250))
+  assert.equal(
+    onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, { options: opts }),
+    undefined
+  )
+  onUsage(
+    { provider: 'trae-cn', model: 'deepseek-v4.1-flash-max', status: 200, ms: 2000, out: 120, account: { ref: 'acc-trae-1' } },
+    opts
+  )
   assert.equal(onAccount({ ref: 'acc-trae-1', provider: 'trae-cn', model: 'deepseek-v4.1-flash-max' }, {}), undefined)
 })
 
@@ -354,4 +363,63 @@ test('onEvent ignores non-billing SSE errors such as rate limits and invalid req
   assert.equal(onAccount({ ref: 'acc-sse3-a', provider: 'sse3-a', model: 'm1' }, {}), undefined)
   assert.equal(onAccount({ ref: 'acc-sse3-b', provider: 'sse3-b', model: 'm1' }, {}), undefined)
   assert.equal(onAccount({ ref: 'acc-sse3-c', provider: 'sse3-c', model: 'm1' }, {}), undefined)
+})
+
+test('auth failure circuit is isolated per account and does not bench healthy siblings on the same model', () => {
+  const seats = [
+    { key: 'iso/m1', weight: 5, account: { ref: 'acc-iso-a', provider: 'iso', model: 'm1' } },
+    { key: 'iso/m1#b', weight: 5, account: { ref: 'acc-iso-b', provider: 'iso', model: 'm1' } },
+  ]
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000 }
+  strategies['weight-health']({}, seats, opts)
+
+  onResponse({ error: 'invalid_api_key' }, { status: 401, options: opts, account: { ref: 'acc-iso-a', provider: 'iso', model: 'm1' } })
+  assert.deepEqual(onAccount({ ref: 'acc-iso-a', provider: 'iso', model: 'm1' }, { options: opts }), { skip: true })
+  assert.equal(onAccount({ ref: 'acc-iso-b', provider: 'iso', model: 'm1' }, { options: opts }), undefined)
+
+  const order = strategies['weight-health']({}, seats, opts)
+  assert.equal(order.length, 2)
+  assert.equal(order[0], 1)
+})
+
+test('the same auth failure reported by onResponse and onUsage is counted once (no doubled cooldown)', async () => {
+  const seats = [{ key: 'dup/m1', weight: 5, account: { ref: 'acc-dup-1', provider: 'dup', model: 'm1' } }]
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 120 }
+  strategies['weight-health']({}, seats, opts)
+
+  onResponse({ error: 'invalid_api_key' }, { status: 401, options: opts, account: { ref: 'acc-dup-1', provider: 'dup', model: 'm1' } })
+  onUsage({ provider: 'dup', model: 'm1', status: 401, account: { ref: 'acc-dup-1' } }, opts)
+  assert.deepEqual(onAccount({ ref: 'acc-dup-1', provider: 'dup', model: 'm1' }, { options: opts }), { skip: true })
+
+  // Base cooldown is 120ms; a doubled cooldown (240ms) would still be cooling after 160ms.
+  await new Promise((r) => setTimeout(r, 160))
+  assert.equal(onAccount({ ref: 'acc-dup-1', provider: 'dup', model: 'm1' }, { options: opts }), undefined)
+})
+
+test('stale HTTP 200 usage after SSE 402 eviction does not restore before the half-open probe', async () => {
+  const seats = [{ key: 'sse402/m1', weight: 5, account: { ref: 'acc-sse402-1', provider: 'sse402', model: 'm1' } }]
+  const opts = { probeCooldownMs: 200 }
+  strategies['weight-health']({}, seats, opts)
+
+  onEvent(
+    { type: 'error', error: { status: 402, message: 'payment required' } },
+    { options: opts, account: { ref: 'acc-sse402-1', provider: 'sse402', model: 'm1' } }
+  )
+  assert.deepEqual(onAccount({ ref: 'acc-sse402-1', provider: 'sse402', model: 'm1' }, { options: opts }), { skip: true })
+
+  // In-flight request finishes 200 with output during cooldown: must NOT clear eviction
+  onUsage(
+    { provider: 'sse402', model: 'm1', status: 200, ms: 1500, ttft_ms: 500, out: 150, account: { ref: 'acc-sse402-1' } },
+    opts
+  )
+  assert.deepEqual(onAccount({ ref: 'acc-sse402-1', provider: 'sse402', model: 'm1' }, { options: opts }), { skip: true })
+
+  // Cooldown elapses: onAccount admits a single probe; its 200 restores the account
+  await new Promise((r) => setTimeout(r, 250))
+  assert.equal(onAccount({ ref: 'acc-sse402-1', provider: 'sse402', model: 'm1' }, { options: opts }), undefined)
+  onUsage(
+    { provider: 'sse402', model: 'm1', status: 200, ms: 1500, ttft_ms: 500, out: 150, account: { ref: 'acc-sse402-1' } },
+    opts
+  )
+  assert.equal(onAccount({ ref: 'acc-sse402-1', provider: 'sse402', model: 'm1' }, { options: opts }), undefined)
 })
