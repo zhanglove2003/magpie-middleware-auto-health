@@ -2,15 +2,17 @@
 //
 // Core capabilities:
 // 1. Auto-evict zero-balance / zero-credit / exhausted accounts (scoped to groups using auto-health/weight-health):
-//    - Channel A (live quota): seat.known && seat.used >= exhaustedThreshold or seat.resting -> skip via onAccount;
+//    - Channel A (live quota): seat.known && seat.used >= exhaustedThreshold or seat.resting -> skip via onAccount & deprioritize in strategy;
 //      automatically restored once Magpie refreshes new credits (used drops below threshold) or reset time passes.
-//    - Channel B (error detection): onResponse / onUsage catches HTTP 402 or quota/balance exhaustion errors -> skip;
+//    - Channel B (error detection): onResponse / onEvent / onUsage catches HTTP 402 or quota/balance exhaustion errors -> skip;
 //      performs a single half-open probe after probeCooldownMin or next 00:05 UTC+8, restoring immediately on 200.
 //    - Fail Fast when every candidate account in the group is exhausted.
-// 2. Temporary fault circuit breaker (breaks session affinity on consecutive stalls/5xx/empty-200/auth failures,
-//    then runs a single half-open probe after cooldown with exponential backoff until 200 recovery).
+// 2. Fast-failover circuit breaker:
+//    - Deterministic auth failures (401/403) trip immediately (1st fail) to avoid sending a second request to a dead key/account.
+//    - Transient faults (stalls/5xx/429/empty-200) trip after circuitThreshold consecutive failures, breaking session affinity,
+//      then run a single half-open probe after cooldown with exponential backoff until 200 recovery.
 // 3. Exact provider + provider/model two-level isolation (prevents substring cross-penalty such as workbuddy -> workbuddy-ai).
-// 4. Severity-graded fault scoring + exponential time decay + fast 200 recovery + EWMA TTFT speed weighting + relative normalization.
+// 4. Severity-graded fault scoring + exponential time decay + fast 200 recovery + EWMA TTFT speed weighting (camelCase ttftMs & snake_case ttft_ms) + latency guard.
 
 const DEFAULT_EXHAUSTED_THRESHOLD = 99.5
 const DEFAULT_PROBE_COOLDOWN_MS = 60 * 60 * 1000
@@ -23,11 +25,13 @@ const MAX_CIRCUIT_COOLDOWN_MS = 15 * 60 * 1000
 const SHORT_CANCEL_MS = 2500
 const MAX_PENALTY = 10
 const MIN_PENALTY_KEEP = 0.05
-const PENALTY_ACTIVATE = 0.8
+const PENALTY_ACTIVATE = 0.5
 const TTFT_ALPHA = 0.25
 const STALE_TTL_MS = 30 * 60 * 1000
 const MANAGED_TTL_MS = 10 * 60 * 1000
 const PROBE_INFLIGHT_MS = 90 * 1000
+const PRUNE_INTERVAL_MS = 60 * 1000
+const MAX_ERROR_SCAN_CHARS = 2048
 
 const EXHAUSTED_BODY_RE = new RegExp(
   [
@@ -73,33 +77,54 @@ const exhaustedMap = new Map()
 // { fails, trips, openUntil, probingUntil, lastFailAt, reason, label }
 const circuitMap = new Map()
 
-const cfg = {
+let lastPruneAt = 0
+
+const DEFAULT_CFG = Object.freeze({
   exhaustedThreshold: DEFAULT_EXHAUSTED_THRESHOLD,
   probeCooldownMs: DEFAULT_PROBE_COOLDOWN_MS,
   halfLifeMs: DEFAULT_HALF_LIFE_MS,
   ttftBaseMs: DEFAULT_TTFT_BASE_MS,
   circuitThreshold: DEFAULT_CIRCUIT_THRESHOLD,
   circuitCooldownMs: DEFAULT_CIRCUIT_COOLDOWN_MS,
-}
+})
 
-function applyOptions(options) {
-  if (!options || typeof options !== 'object') return
+let cachedOptionsRef = null
+let cachedCfg = DEFAULT_CFG
+
+// Pure per-call config resolution to prevent concurrent multi-group option races
+function resolveConfig(options) {
+  if (!options || typeof options !== 'object') return DEFAULT_CFG
+  if (options === cachedOptionsRef) return cachedCfg
+
+  const next = {
+    exhaustedThreshold: DEFAULT_CFG.exhaustedThreshold,
+    probeCooldownMs: DEFAULT_CFG.probeCooldownMs,
+    halfLifeMs: DEFAULT_CFG.halfLifeMs,
+    ttftBaseMs: DEFAULT_CFG.ttftBaseMs,
+    circuitThreshold: DEFAULT_CFG.circuitThreshold,
+    circuitCooldownMs: DEFAULT_CFG.circuitCooldownMs,
+  }
+
   const th = Number(options.exhaustedThreshold)
-  if (Number.isFinite(th) && th > 0 && th <= 100) cfg.exhaustedThreshold = th
+  if (Number.isFinite(th) && th > 0 && th <= 100) next.exhaustedThreshold = th
   const cdMin = Number(options.probeCooldownMin)
-  if (Number.isFinite(cdMin) && cdMin >= 1) cfg.probeCooldownMs = cdMin * 60 * 1000
+  if (Number.isFinite(cdMin) && cdMin >= 1) next.probeCooldownMs = cdMin * 60 * 1000
   const hlMin = Number(options.halfLifeMin)
-  if (Number.isFinite(hlMin) && hlMin > 0) cfg.halfLifeMs = hlMin * 60 * 1000
+  if (Number.isFinite(hlMin) && hlMin > 0) next.halfLifeMs = hlMin * 60 * 1000
   const hlMs = Number(options.halfLifeMs)
-  if (Number.isFinite(hlMs) && hlMs > 0) cfg.halfLifeMs = hlMs
+  if (Number.isFinite(hlMs) && hlMs > 0) next.halfLifeMs = hlMs
   const ttft = Number(options.ttftBaseMs)
-  if (Number.isFinite(ttft) && ttft >= 200) cfg.ttftBaseMs = ttft
+  if (Number.isFinite(ttft) && ttft >= 200) next.ttftBaseMs = ttft
   const cTh = Number(options.circuitThreshold)
-  if (Number.isFinite(cTh) && cTh >= 0) cfg.circuitThreshold = Math.floor(cTh)
+  if (Number.isFinite(cTh) && cTh >= 0) next.circuitThreshold = Math.floor(cTh)
   const cCdMin = Number(options.circuitCooldownMin)
-  if (Number.isFinite(cCdMin) && cCdMin > 0) cfg.circuitCooldownMs = cCdMin * 60 * 1000
+  if (Number.isFinite(cCdMin) && cCdMin > 0) next.circuitCooldownMs = cCdMin * 60 * 1000
   const cCdMs = Number(options.circuitCooldownMs)
-  if (Number.isFinite(cCdMs) && cCdMs > 0) cfg.circuitCooldownMs = cCdMs
+  if (Number.isFinite(cCdMs) && cCdMs > 0) next.circuitCooldownMs = cCdMs
+
+  cachedOptionsRef = options
+  cachedCfg = next
+  return next
 }
 
 function nowMs() {
@@ -219,7 +244,7 @@ function isManaged(ref, memberKey, provider, now) {
 }
 
 // ---------- Exhaustion state management ----------
-function markExhausted(key, { source, reason, until, label }, now) {
+function markExhausted(key, { source, reason, until, label }, now, cfg) {
   if (!key) return
   const prev = exhaustedMap.get(key)
   const nextUntil = until || Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now))
@@ -245,6 +270,19 @@ function clearExhausted(key, why) {
   console.log(`auto-health: restored ${prev.label} (${why})`)
 }
 
+function findExhaustedRecord(ref, memberKey, provider) {
+  const candidates = []
+  if (ref) candidates.push(`ref:${ref}`)
+  if (memberKey) candidates.push(`mem:${memberKey}`)
+  if (!ref && !memberKey && provider) candidates.push(`prov:${provider}`)
+
+  for (const key of candidates) {
+    const rec = exhaustedMap.get(key)
+    if (rec) return { key, rec }
+  }
+  return null
+}
+
 // ---------- Temporary fault circuit breaker ----------
 function circuitKeysFor(ref, memberKey) {
   const keys = []
@@ -261,7 +299,7 @@ function findActiveCircuit(ref, memberKey) {
   return null
 }
 
-function recordCircuitFail(ref, memberKey, reason, label, now) {
+function recordCircuitFail(ref, memberKey, reason, label, now, cfg, immediate = false) {
   if (cfg.circuitThreshold <= 0) return
   const keys = circuitKeysFor(ref, memberKey)
   if (!keys.length) return
@@ -287,7 +325,7 @@ function recordCircuitFail(ref, memberKey, reason, label, now) {
     rec.reason = reason
     if (label) rec.label = label
 
-    if (wasOpenOrProbing || rec.fails >= cfg.circuitThreshold) {
+    if (immediate || wasOpenOrProbing || rec.fails >= cfg.circuitThreshold) {
       rec.trips = Math.min(4, rec.trips + 1)
       const cooldown = Math.min(
         MAX_CIRCUIT_COOLDOWN_MS,
@@ -367,7 +405,7 @@ function pruneCircuits(now) {
   }
 }
 
-function checkSeatQuota(seat, now) {
+function checkSeatQuota(seat, now, cfg) {
   const { provider, memberKey, ref, rawKey } = parseSeat(seat)
   const exKey = exhaustKeyOf(ref, memberKey, provider)
   const label = memberKey || rawKey || provider || ref
@@ -389,7 +427,8 @@ function checkSeatQuota(seat, now) {
           until,
           label,
         },
-        now
+        now,
+        cfg
       )
       return true
     }
@@ -402,22 +441,26 @@ function checkSeatQuota(seat, now) {
 
   if (resting) {
     const until = soonMs > now ? soonMs : now + cfg.probeCooldownMs
-    markExhausted(exKey, { source: 'quota', reason: 'resting', until, label }, now)
+    markExhausted(exKey, { source: 'quota', reason: 'resting', until, label }, now, cfg)
     return true
   }
 
-  const rec = exhaustedMap.get(exKey)
-  if (!rec) return false
-  return now < rec.until
+  const hit = findExhaustedRecord(ref, memberKey, provider)
+  if (!hit) return false
+  return now < hit.rec.until || now < hit.rec.probingUntil
 }
 
-function bodyToText(body) {
+function bodyToSnippet(body) {
   if (body == null) return ''
-  if (typeof body === 'string') return body
+  if (typeof body === 'string') {
+    return body.length > MAX_ERROR_SCAN_CHARS ? body.slice(0, MAX_ERROR_SCAN_CHARS) : body
+  }
   try {
-    return JSON.stringify(body)
+    const str = JSON.stringify(body)
+    return str.length > MAX_ERROR_SCAN_CHARS ? str.slice(0, MAX_ERROR_SCAN_CHARS) : str
   } catch {
-    return String(body)
+    const str = String(body)
+    return str.length > MAX_ERROR_SCAN_CHARS ? str.slice(0, MAX_ERROR_SCAN_CHARS) : str
   }
 }
 
@@ -426,15 +469,24 @@ function detectExhaustedResponse(status, body) {
   if (code === 402) return 'http-402-payment-required'
   if (code === 200 || !Number.isFinite(code)) return null
   if (code !== 400 && code !== 403 && code !== 429 && code < 500) return null
-  const text = bodyToText(body)
+  const text = bodyToSnippet(body)
   if (!text) return null
   const m = text.match(EXHAUSTED_BODY_RE)
   return m ? `err-${code}:${m[0].slice(0, 32)}` : null
 }
 
+function extractContextMeta(ctx) {
+  const acc = ctx && ctx.account && typeof ctx.account === 'object' ? ctx.account : null
+  const ref = String((acc && acc.ref) || '').trim()
+  const provider = String((acc && acc.provider) || (ctx && ctx.provider) || '').trim()
+  const model = String((acc && acc.model) || (ctx && ctx.model) || '').trim()
+  const memberKey = provider && model ? `${provider}/${model}` : ''
+  return { acc, ref, provider, model, memberKey }
+}
+
 // ---------- Hook 1: onAccount (pre-request eviction) ----------
 export function onAccount(account, ctx) {
-  applyOptions(ctx && ctx.options)
+  const cfg = resolveConfig(ctx && ctx.options)
   if (!account || typeof account !== 'object') return
 
   const now = nowMs()
@@ -459,7 +511,8 @@ export function onAccount(account, ctx) {
           until: soonMs > now ? soonMs : now + cfg.probeCooldownMs,
           label: memberKey || provider || ref,
         },
-        now
+        now,
+        cfg
       )
       return { skip: true }
     }
@@ -471,102 +524,130 @@ export function onAccount(account, ctx) {
     return
   }
 
-  const candidates = []
-  if (ref) candidates.push(`ref:${ref}`)
-  if (memberKey) candidates.push(`mem:${memberKey}`)
-
-  for (const key of candidates) {
-    const rec = exhaustedMap.get(key)
-    if (!rec) continue
-
+  const exHit = findExhaustedRecord(ref, memberKey, '')
+  if (exHit) {
+    const { rec } = exHit
     if (now < rec.until) return { skip: true }
     if (now < rec.probingUntil) return { skip: true }
 
     rec.probingUntil = now + PROBE_INFLIGHT_MS
     const tag = rec.source === 'quota' ? 'after reset' : 'cooldown elapsed'
     console.log(`auto-health: half-open probe ${rec.label} (${tag})`)
-    return
   }
 
   const circuitDecision = checkCircuitSkip(ref, memberKey, now)
   if (circuitDecision) return circuitDecision
 }
 
-// ---------- Hook 2: onResponse (error-based exhaustion detection) ----------
+// ---------- Hook 2: onResponse (error-based exhaustion detection for JSON responses) ----------
 export function onResponse(body, ctx) {
-  applyOptions(ctx && ctx.options)
+  const cfg = resolveConfig(ctx && ctx.options)
   if (!ctx || typeof ctx !== 'object') return
 
   const now = nowMs()
-  const acc = ctx.account && typeof ctx.account === 'object' ? ctx.account : null
-  const ref = String((acc && acc.ref) || '').trim()
-  const provider = String((acc && acc.provider) || ctx.provider || '').trim()
-  const model = String((acc && acc.model) || ctx.model || '').trim()
-  const memberKey = provider && model ? `${provider}/${model}` : ''
-
+  const { ref, provider, memberKey } = extractContextMeta(ctx)
   if (!isManaged(ref, memberKey, provider, now)) return
 
   const reason = detectExhaustedResponse(ctx.status, body)
-  if (!reason) return
+  if (reason) {
+    const exKey = exhaustKeyOf(ref, memberKey, provider)
+    markExhausted(
+      exKey,
+      {
+        source: 'error',
+        reason,
+        until: Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now)),
+        label: memberKey || provider || ref,
+      },
+      now,
+      cfg
+    )
+    return
+  }
 
-  const exKey = exhaustKeyOf(ref, memberKey, provider)
-  const label = memberKey || provider || ref
-  markExhausted(
-    exKey,
-    {
-      source: 'error',
-      reason,
-      until: Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now)),
-      label,
-    },
-    now
-  )
+  // Immediate fast-failover for deterministic auth failures on JSON error responses
+  const code = Number(ctx.status)
+  if (code === 401 || code === 403) {
+    recordCircuitFail(ref, memberKey, `auth-${code}`, memberKey || provider || ref, now, cfg, true)
+  }
 }
 
-// ---------- Hook 3: onUsage (health scoring + probe recovery) ----------
+// ---------- Hook 3: onEvent (SSE stream error detection) ----------
+export const events = ['error']
+
+export function onEvent(event, ctx) {
+  const cfg = resolveConfig(ctx && ctx.options)
+  if (!event || typeof event !== 'object' || !ctx || typeof ctx !== 'object') return
+
+  const now = nowMs()
+  const { ref, provider, memberKey } = extractContextMeta(ctx)
+  if (!isManaged(ref, memberKey, provider, now)) return
+
+  const snippet = bodyToSnippet(event)
+  if (!snippet) return
+
+  const m = snippet.match(EXHAUSTED_BODY_RE)
+  if (m) {
+    const exKey = exhaustKeyOf(ref, memberKey, provider)
+    markExhausted(
+      exKey,
+      {
+        source: 'error',
+        reason: `sse-err:${m[0].slice(0, 32)}`,
+        until: Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now)),
+        label: memberKey || provider || ref,
+      },
+      now,
+      cfg
+    )
+  }
+}
+
+// ---------- Hook 4: onUsage (health scoring + probe recovery) ----------
 function classifyUsage(row) {
   const status = Number(row.status)
   const ms = Number(row.ms) || 0
   const out = Number(row.out) || 0
   const reasoning = Number(row.reasoning) || 0
-  const ttft = Number(row.ttft_ms) > 0 ? Number(row.ttft_ms) : (ms > 0 ? ms : null)
+  const rawTtft = Number(row.ttftMs) > 0 ? Number(row.ttftMs) : Number(row.ttft_ms)
+  const ttft = rawTtft > 0 ? rawTtft : (ms > 0 ? ms : null)
 
   if (status === 200) {
     if (out === 0 && reasoning === 0) {
-      return { kind: 'empty', delta: 0.8, ttft: null, reason: 'empty-200' }
+      return { kind: 'empty', delta: 0.8, ttft: null, reason: 'empty-200', immediate: false }
     }
-    return { kind: 'ok', delta: 0, ttft, reason: 'ok' }
+    return { kind: 'ok', delta: 0, ttft, reason: 'ok', immediate: false }
   }
 
   if (status === 402) {
-    return { kind: 'exhausted', delta: 3.0, ttft: null, reason: 'http-402-payment-required' }
+    return { kind: 'exhausted', delta: 3.0, ttft: null, reason: 'http-402-payment-required', immediate: true }
   }
 
   if (status === 400 || status === 404 || status === 422) {
-    return { kind: 'ignore', delta: 0, ttft: null, reason: `client-${status}` }
+    return { kind: 'ignore', delta: 0, ttft: null, reason: `client-${status}`, immediate: false }
   }
 
   if (status === 499) {
     if (ms > 0 && ms < SHORT_CANCEL_MS) {
-      return { kind: 'ignore', delta: 0, ttft: null, reason: 'short-cancel' }
+      return { kind: 'ignore', delta: 0, ttft: null, reason: 'short-cancel', immediate: false }
     }
     const delta = out === 0 ? 1.6 : 1.0
-    return { kind: 'fail', delta, ttft: null, reason: out === 0 ? 'stall-499' : 'stream-drop-499' }
+    return { kind: 'fail', delta, ttft: null, reason: out === 0 ? 'stall-499' : 'stream-drop-499', immediate: false }
   }
 
   if (status === 401 || status === 403) {
-    return { kind: 'fail', delta: 2.5, ttft: null, reason: `auth-${status}` }
+    return { kind: 'fail', delta: 2.5, ttft: null, reason: `auth-${status}`, immediate: true }
   }
 
   if (status === 429) {
-    return { kind: 'fail', delta: 1.8, ttft: null, reason: 'rate-limit-429' }
+    return { kind: 'fail', delta: 1.8, ttft: null, reason: 'rate-limit-429', immediate: false }
   }
 
   if (!Number.isFinite(status) || status === 0 || status >= 500) {
-    return { kind: 'fail', delta: 2.0, ttft: null, reason: `upstream-${status || 0}` }
+    return { kind: 'fail', delta: 2.0, ttft: null, reason: `upstream-${status || 0}`, immediate: false }
   }
 
-  return { kind: 'fail', delta: 1.0, ttft: null, reason: `http-${status}` }
+  return { kind: 'fail', delta: 1.0, ttft: null, reason: `http-${status}`, immediate: false }
 }
 
 function updateStat(map, key, cls, scale, now, halfLifeMs, logLabel) {
@@ -600,7 +681,7 @@ function updateStat(map, key, cls, scale, now, halfLifeMs, logLabel) {
 }
 
 export function onUsage(row, options) {
-  applyOptions(options)
+  const cfg = resolveConfig(options)
   if (!row || typeof row !== 'object') return
   const provider = String(row.provider || '').trim()
   if (!provider) return
@@ -612,8 +693,9 @@ export function onUsage(row, options) {
   const model = String(row.model || row.served || '').trim()
   const memberKey = model ? `${provider}/${model}` : ''
   const ref = String((row.account && typeof row.account === 'object' ? row.account.ref : '') || '').trim()
+  const managed = isManaged(ref, memberKey, provider, now)
 
-  if (cls.kind === 'exhausted' && isManaged(ref, memberKey, provider, now)) {
+  if (cls.kind === 'exhausted' && managed) {
     const exKey = exhaustKeyOf(ref, memberKey, provider)
     markExhausted(
       exKey,
@@ -623,7 +705,8 @@ export function onUsage(row, options) {
         until: Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now)),
         label: memberKey || provider,
       },
-      now
+      now,
+      cfg
     )
   }
 
@@ -641,8 +724,8 @@ export function onUsage(row, options) {
       }
     }
     clearCircuit(ref, memberKey, 'recovered-200', now)
-  } else if ((cls.kind === 'fail' || cls.kind === 'empty') && isManaged(ref, memberKey, provider, now)) {
-    recordCircuitFail(ref, memberKey, cls.reason, memberKey || provider, now)
+  } else if ((cls.kind === 'fail' || cls.kind === 'empty') && managed) {
+    recordCircuitFail(ref, memberKey, cls.reason, memberKey || provider, now, cfg, cls.immediate)
   }
 
   if (memberKey) {
@@ -652,30 +735,37 @@ export function onUsage(row, options) {
     updateStat(providerStats, provider, cls, 1.0, now, cfg.halfLifeMs, provider)
   }
 
-  if (modelStats.size + providerStats.size > 128) {
+  if (
+    now - lastPruneAt >= PRUNE_INTERVAL_MS &&
+    (modelStats.size + providerStats.size > 128 || circuitMap.size > 128)
+  ) {
+    lastPruneAt = now
     pruneMap(modelStats, now, cfg.halfLifeMs)
     pruneMap(providerStats, now, cfg.halfLifeMs)
-  }
-  if (circuitMap.size > 128) {
     pruneCircuits(now)
   }
 }
 
 // ---------- Routing strategy: weight-health ----------
-function evaluateSeat(seat, now) {
+function evaluateSeat(seat, now, cfg) {
   const { provider, memberKey } = parseSeat(seat)
   const mStat = memberKey ? getDecayed(modelStats, memberKey, now, cfg.halfLifeMs) : null
   const pStat = provider ? getDecayed(providerStats, provider, now, cfg.halfLifeMs) : null
 
   const mPen = mStat ? mStat.penalty : 0
   const pPen = pStat ? pStat.penalty : 0
-  const penalty = Math.max(mPen, pPen * 0.85)
+  let penalty = Math.max(mPen, pPen * 0.85)
 
   const ttft = (mStat && mStat.ewmaTtft != null) ? mStat.ewmaTtft : (pStat ? pStat.ewmaTtft : null)
   let speedFactor = 1.0
   if (ttft != null && ttft > 0) {
-    const raw = Math.sqrt(cfg.ttftBaseMs / ttft)
-    speedFactor = Math.max(0.65, Math.min(1.25, raw))
+    const raw = Math.pow(cfg.ttftBaseMs / ttft, 0.75)
+    speedFactor = Math.max(0.25, Math.min(1.5, raw))
+    // Latency guard: softly penalize consistently sluggish seats (> 3x ttftBaseMs)
+    if (ttft > cfg.ttftBaseMs * 3) {
+      const slowRatio = Math.min(3, ttft / (cfg.ttftBaseMs * 3))
+      penalty += (slowRatio - 1) * 1.2
+    }
   }
 
   return { penalty, speedFactor }
@@ -684,23 +774,31 @@ function evaluateSeat(seat, now) {
 function weightedShuffle(items) {
   const remain = items.slice()
   const out = []
+  let total = 0
+  for (let i = 0; i < remain.length; i++) total += remain[i].w
+
   while (remain.length) {
-    const total = remain.reduce((t, r) => t + r.w, 0)
     let r = Math.random() * total
     let pick = remain.length - 1
     for (let k = 0; k < remain.length; k++) {
       r -= remain[k].w
-      if (r <= 0) { pick = k; break }
+      if (r <= 0) {
+        pick = k
+        break
+      }
     }
-    out.push(remain[pick].i)
-    remain.splice(pick, 1)
+    const chosen = remain[pick]
+    out.push(chosen.i)
+    total -= chosen.w
+    const last = remain.pop()
+    if (pick < remain.length) remain[pick] = last
   }
   return out
 }
 
 export const strategies = {
   'weight-health': (pool, seats, options) => {
-    applyOptions(options)
+    const cfg = resolveConfig(options)
     if (!Array.isArray(seats) || !seats.length) return []
 
     const now = nowMs()
@@ -713,16 +811,16 @@ export const strategies = {
       const { provider, memberKey, ref } = parseSeat(seat)
       markManaged(provider, memberKey, ref, now)
 
-      if (checkSeatQuota(seat, now)) {
+      if (checkSeatQuota(seat, now, cfg)) {
         evicted.push(i)
         continue
       }
 
       const circuitHit = findActiveCircuit(ref, memberKey)
-      if (circuitHit && now < circuitHit.rec.openUntil) {
-        circuitOpen.push({ i, openUntil: circuitHit.rec.openUntil, ref, memberKey })
+      if (circuitHit && (now < circuitHit.rec.openUntil || now < circuitHit.rec.probingUntil)) {
+        circuitOpen.push({ i, openUntil: Math.max(circuitHit.rec.openUntil, circuitHit.rec.probingUntil), ref, memberKey })
       } else {
-        active.push({ i, seat, ev: evaluateSeat(seat, now) })
+        active.push({ i, seat, ev: evaluateSeat(seat, now, cfg) })
       }
     }
 

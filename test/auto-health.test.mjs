@@ -176,3 +176,61 @@ test('when all non-exhausted seats are circuit-open, unlocks the earliest-expiri
   assert.equal(onAccount({ ref: 'acc-pa', provider: 'pool-a', model: 'm1' }, { options: opts }), undefined)
   assert.deepEqual(onAccount({ ref: 'acc-pb', provider: 'pool-b', model: 'm1' }, { options: opts }), { skip: true })
 })
+
+import { events, onEvent } from '../auto-health.middleware.js'
+
+test('trips circuit immediately on deterministic 401/403 auth errors', () => {
+  const seats = [
+    { key: 'auth-p1/m1', weight: 5, account: { ref: 'acc-auth-1', provider: 'auth-p1' } },
+    { key: 'auth-p2/m1', weight: 5, account: { ref: 'acc-auth-2', provider: 'auth-p2' } },
+  ]
+  const opts = { circuitThreshold: 2, circuitCooldownMs: 60_000 }
+  strategies['weight-health']({}, seats, opts)
+
+  onResponse({ error: 'invalid_api_key' }, { status: 401, account: { ref: 'acc-auth-1', provider: 'auth-p1', model: 'm1' } })
+  assert.deepEqual(
+    onAccount({ ref: 'acc-auth-1', provider: 'auth-p1', model: 'm1' }, { options: opts }),
+    { skip: true }
+  )
+  assert.deepEqual(strategies['weight-health']({}, seats, opts), [1, 0])
+})
+
+test('onEvent detects SSE quota errors and evicts immediately', () => {
+  assert.ok(Array.isArray(events) && events.includes('error'))
+  const seats = [
+    { key: 'sse-p1/m1', weight: 4, account: { ref: 'acc-sse-1', provider: 'sse-p1' } },
+    { key: 'sse-p2/m1', weight: 4, account: { ref: 'acc-sse-2', provider: 'sse-p2' } },
+  ]
+  strategies['weight-health']({}, seats)
+
+  onEvent(
+    { type: 'error', error: { message: '当前账户积分已用完，请充值' } },
+    { account: { ref: 'acc-sse-1', provider: 'sse-p1', model: 'm1' } }
+  )
+  assert.deepEqual(
+    onAccount({ ref: 'acc-sse-1', provider: 'sse-p1', model: 'm1' }, {}),
+    { skip: true }
+  )
+  assert.equal(
+    onAccount({ ref: 'acc-sse-2', provider: 'sse-p2', model: 'm1' }, {}),
+    undefined
+  )
+})
+
+test('reads camelCase ttftMs and heavily deprioritizes sluggish seats', () => {
+  const seats = [
+    { key: 'spd-fast/m1', weight: 3 },
+    { key: 'spd-slow/m1', weight: 3 },
+  ]
+  const opts = { ttftBaseMs: 2000 }
+  for (let i = 0; i < 4; i++) {
+    onUsage({ provider: 'spd-fast', model: 'm1', status: 200, ms: 2000, ttftMs: 500, out: 100 }, opts)
+    onUsage({ provider: 'spd-slow', model: 'm1', status: 200, ms: 16000, ttftMs: 14000, out: 100 }, opts)
+  }
+  const counts = [0, 0]
+  for (let i = 0; i < 1000; i++) {
+    const order = strategies['weight-health']({}, seats, opts)
+    counts[order[0]]++
+  }
+  assert.ok(counts[0] > 900, `expected fast seat to win >90% of picks, got ${counts[0]}/1000`)
+})
