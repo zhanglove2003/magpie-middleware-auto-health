@@ -725,3 +725,251 @@ test('a probing seat is re-promoted to the front, throttled and capped per windo
     assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // capped: waits it out
   }
 })
+
+test('a host-quota eviction is re-checked after balanceProbeMs instead of waiting out seat.soon', async () => {
+  const mod = await fresh()
+  const opts = { balanceProbeMs: 100, probeCooldownMs: 60_000 }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts) // evicted with a next check in 100ms
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+  await sleep(130)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // the balance probe
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // still host-blocked
+})
+
+test('a balance probe that still answers 402 backs off gently instead of pinning to seat.soon', async () => {
+  const mod = await fresh()
+  const opts = { balanceProbeMs: 100, probeCooldownMs: 60_000, probeInflightMs: 60_000 }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  await sleep(130)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // balance probe
+
+  // The probe answers 402: the seat stays host-blocked and the next check doubles to 200ms.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, time: t0 - 50 }), opts)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+  await sleep(240)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe again (200ms)
+
+  const t1 = Date.now()
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, time: t1 - 50 }), opts)
+  await sleep(240)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // still cooling (400ms)
+  await sleep(220)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe again (400ms)
+})
+
+test('an empty balance probe window re-arms at the same level and does not back off', async () => {
+  const mod = await fresh()
+  const opts = { balanceProbeMs: 100, probeCooldownMs: 60_000, probeInflightMs: 40 }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  await sleep(130)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // balance probe, 40ms window
+  await sleep(70)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // window closed with no row
+  await sleep(130)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // re-armed at 100ms, not 200ms
+})
+
+test('a host-quota eviction clears when the host stops resting the seat and has no reading', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 60_000, balanceProbeMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9, resting: true }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // resting, quota unknown
+
+  // The host stops resting it and still has no reading: the quota-sourced eviction must not hold.
+  seats[0].resting = false
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('an error-sourced eviction is not cleared by an unknown host quota', async () => {
+  const mod = await fresh()
+  const opts = { probeCooldownMs: 60_000, balanceProbeMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // error-exhausted
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // unknown quota does not clear it
+})
+
+test('a 402 that is not the balance probe does not push the balance ladder', async () => {
+  const mod = await fresh()
+  const opts = { balanceProbeMs: 100, probeCooldownMs: 60_000, probeInflightMs: 60_000 }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts) // evicted, next check in 100ms
+
+  // A concurrent request (or an older in-flight one) reports 402 while the seat cools: no probe has
+  // run yet, so the wait must stay at its base level.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, time: now + 5 }), opts)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+  await sleep(130)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // 100ms, not 200ms
+})
+
+test('a balance probe that answers 200 lets the seat serve while the host reading catches up', async () => {
+  const mod = await fresh()
+  const opts = {
+    balanceProbeMs: 100,
+    probePassGraceMs: 300,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 60_000,
+  }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  await sleep(130)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // balance probe
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 50 }), opts)
+
+  // seat.used still says 100: the seat serves through the grace window instead of being evicted
+  // again on the stale reading — and a real 200 it answers inside the grace does not end it either.
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  }
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 20 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  // Once the grace is over the stale reading benches it again.
+  await sleep(330)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+})
+
+test('a 402 during the balance grace ends it and benches the seat again', async () => {
+  const mod = await fresh()
+  const opts = {
+    balanceProbeMs: 100,
+    probePassGraceMs: 60_000,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 60_000,
+  }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  await sleep(130)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // balance probe
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 50 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // serving in grace
+
+  // A real request fails the same way the host warned about: the grace is over.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, time: t0 + 5 }), opts)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+})
+
+test('a 200 that started after the probe window does not end the balance grace', async () => {
+  const mod = await fresh()
+  const opts = {
+    balanceProbeMs: 100,
+    probePassGraceMs: 60_000,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 60_000,
+  }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  await sleep(130)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // balance probe
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 50 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // serving in grace
+
+  // A later 200 whose request started after the probe window must not clear the quota record: the
+  // seat keeps serving through the grace instead of being evicted again on the stale reading.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 120_000 }), opts)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  }
+})
