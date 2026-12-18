@@ -665,7 +665,9 @@ function maybeRestoreOnSuccess(rec, rowTime, now, cfg) {
         rec.exhausted = null
       }
       console.log(`auto-health: restored ${rec.key} (${how})`)
-    } else if (!probing && now >= ex.until && rowTime >= ex.since) {
+    } else if (!probing && ex.until > 0 && now >= ex.until && rowTime >= ex.since) {
+      // A success after the cooldown ran out clears an error-sourced record. A host-quota record in
+      // balance grace (its `until` is 0) keeps serving: only the host's own reading may end it.
       rec.exhausted = null
       console.log(`auto-health: restored ${rec.key} (recovered 200)`)
     }

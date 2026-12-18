@@ -938,3 +938,38 @@ test('a 402 during the balance grace ends it and benches the seat again', async 
     assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
   }
 })
+
+test('a 200 that started after the probe window does not end the balance grace', async () => {
+  const mod = await fresh()
+  const opts = {
+    balanceProbeMs: 100,
+    probePassGraceMs: 60_000,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 60_000,
+  }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  await sleep(130)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // balance probe
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 50 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // serving in grace
+
+  // A later 200 whose request started after the probe window must not clear the quota record: the
+  // seat keeps serving through the grace instead of being evicted again on the stale reading.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 120_000 }), opts)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  }
+})
