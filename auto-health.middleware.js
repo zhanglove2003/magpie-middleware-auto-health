@@ -46,6 +46,11 @@ const PROBE_START_SLACK_MS = 2000
 // seat, and a seat that waits at the back gets no second chance before the window ends.
 const PROBE_REPROMOTE_MS = 15 * 1000
 const PROBE_REPROMOTE_MAX = 3
+// A host-quota-evicted seat is re-checked with one real request this often: a recharge or a reset
+// must be noticed in minutes, not after the renewal window the host named (which can be days away).
+// A probe that lands and still fails doubles the wait, up to the cap.
+const DEFAULT_BALANCE_PROBE_MS = 15 * 60 * 1000
+const MAX_BALANCE_PROBE_MS = 120 * 60 * 1000
 const CIRCUIT_FAIL_DEDUP_MS = 1500
 const PRUNE_INTERVAL_MS = 60 * 1000
 
@@ -59,6 +64,7 @@ const DEFAULT_CFG = {
   probeInflightMs: PROBE_INFLIGHT_MS,
   probeRepromoteMs: PROBE_REPROMOTE_MS,
   probeRepromoteMax: PROBE_REPROMOTE_MAX,
+  balanceProbeMs: DEFAULT_BALANCE_PROBE_MS,
 }
 let cachedOptionsRef = null
 let cachedCfg = DEFAULT_CFG
@@ -84,6 +90,7 @@ function resolveConfig(options) {
     probeInflightMs: DEFAULT_CFG.probeInflightMs,
     probeRepromoteMs: DEFAULT_CFG.probeRepromoteMs,
     probeRepromoteMax: DEFAULT_CFG.probeRepromoteMax,
+    balanceProbeMs: DEFAULT_CFG.balanceProbeMs,
   }
 
   const th = Number(options.exhaustedThreshold)
@@ -110,6 +117,10 @@ function resolveConfig(options) {
   if (Number.isFinite(pReMs) && pReMs >= 0) next.probeRepromoteMs = pReMs
   const pReMax = Number(options.probeRepromoteMax)
   if (Number.isFinite(pReMax) && pReMax >= 1) next.probeRepromoteMax = Math.floor(pReMax)
+  const bMin = Number(options.balanceProbeMin)
+  if (Number.isFinite(bMin) && bMin > 0) next.balanceProbeMs = bMin * 60 * 1000
+  const bMs = Number(options.balanceProbeMs)
+  if (Number.isFinite(bMs) && bMs > 0) next.balanceProbeMs = bMs
 
   cachedOptionsRef = options
   cachedCfg = next
@@ -473,9 +484,14 @@ function expireExhaustedProbe(rec, ex, now, cfg) {
   if (!(ex.probeStartedAt > 0) || now <= ex.probeUntil) return
   ex.probeStartedAt = 0
   ex.probeUntil = 0
-  ex.until = now + cfg.probeCooldownMs
+  // A window with no row was never tried: it re-arms at the same level, it does not back off.
+  ex.until = now + (ex.source === 'quota' ? balanceCooldownFor(ex.balanceTries || 0, cfg) : cfg.probeCooldownMs)
   ex.reason = 'probe-timeout'
   console.log(`auto-health: exhausted probe timeout ${rec.key}`)
+}
+
+function balanceCooldownFor(tries, cfg) {
+  return Math.min(MAX_BALANCE_PROBE_MS, cfg.balanceProbeMs * Math.pow(2, Math.max(0, tries)))
 }
 
 function probeRowVerdict(probeStartedAt, probeUntil, rowTime) {
@@ -486,31 +502,31 @@ function probeRowVerdict(probeStartedAt, probeUntil, rowTime) {
 }
 
 // Host-reported quota (seat.known/used/resting/soon). Returns true when the host says the seat
-// must be evicted (authoritative; cleared only when the host reports fresh quota).
+// must be evicted (authoritative; cleared only when the host reports fresh quota or stops resting
+// the seat). `until` is when the seat is next re-checked with one real request: the host's own
+// renewal time when that is nearer, but never later than the balance-probe wait, so a seat that was
+// reset or recharged comes back in minutes instead of days.
 function syncHostQuota(rec, seat, now, cfg) {
   const known = seat.known === true
   const used = Number(seat.used)
   const resting = seat.resting === true
   const soonMs = maxSoonMs(seat.soon)
-  const until = soonMs > now ? soonMs : now + cfg.probeCooldownMs
+  const cap = now + cfg.balanceProbeMs
+  const until = soonMs > now ? Math.min(soonMs, cap) : cap
 
   if (known && Number.isFinite(used)) {
     if (resting || used >= cfg.exhaustedThreshold) {
       const prev = rec.exhausted
       const reason = resting ? 'resting' : 'quota-exhausted'
-      if (prev && prev.source === 'quota' && prev.reason === reason) return true
-      rec.exhausted = {
-        source: 'quota',
-        reason,
-        since: now,
-        until,
-        probeStartedAt: 0,
-        probeUntil: 0,
-        lastProbeFrom: 0,
-        lastProbeUntil: 0,
-        promoteCount: 0,
-        lastPromoteAt: 0,
+      if (prev && prev.source === 'quota') {
+        // The same eviction, whatever the host calls it: keep its probe and backoff state.
+        if (prev.reason !== reason) {
+          prev.reason = reason
+          console.log(`auto-health: evicted ${rec.key} (${reason}, used=${used})`)
+        }
+        return true
       }
+      rec.exhausted = newHostQuotaRecord(reason, now, until)
       console.log(`auto-health: evicted ${rec.key} (${reason}, used=${used})`)
       return true
     }
@@ -520,24 +536,38 @@ function syncHostQuota(rec, seat, now, cfg) {
 
   if (resting) {
     const prev = rec.exhausted
-    if (prev && prev.source === 'quota' && prev.reason === 'resting') return true
-    rec.exhausted = {
-      source: 'quota',
-      reason: 'resting',
-      since: now,
-      until,
-      probeStartedAt: 0,
-      probeUntil: 0,
-      lastProbeFrom: 0,
-      lastProbeUntil: 0,
-      promoteCount: 0,
-      lastPromoteAt: 0,
+    if (prev && prev.source === 'quota') {
+      if (prev.reason !== 'resting') {
+        prev.reason = 'resting'
+        console.log(`auto-health: evicted ${rec.key} (resting)`)
+      }
+      return true
     }
+    rec.exhausted = newHostQuotaRecord('resting', now, until)
     console.log(`auto-health: evicted ${rec.key} (resting)`)
     return true
   }
 
+  // The host neither rests the seat nor has a reading for it: its own reason to keep the seat out
+  // is gone, so a quota-sourced eviction must not hold the seat on a stale backoff.
+  if (rec.exhausted && rec.exhausted.source === 'quota') clearExhausted(rec, 'host-unrested')
   return false
+}
+
+function newHostQuotaRecord(reason, now, until) {
+  return {
+    source: 'quota',
+    reason,
+    since: now,
+    until,
+    balanceTries: 0,
+    probeStartedAt: 0,
+    probeUntil: 0,
+    lastProbeFrom: 0,
+    lastProbeUntil: 0,
+    promoteCount: 0,
+    lastPromoteAt: 0,
+  }
 }
 
 function startProbe(rec, now, cfg) {
@@ -625,6 +655,21 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   // exhaustion probe's slot, and not the circuit probe's cooldown.
   if (wasProbing && exVerdict === 'other') return
   if (!wasProbing && cirProbing && cirVerdict === 'other') return
+  if (prev && prev.source === 'quota') {
+    // The host still says this seat is out of quota: keep it host-evicted and back the next
+    // balance probe off gently instead of pinning it to the host's renewal time.
+    const tries = Math.min(4, (prev.balanceTries || 0) + 1)
+    const cooldown = balanceCooldownFor(tries, cfg)
+    prev.balanceTries = tries
+    prev.until = now + cooldown
+    prev.probeStartedAt = 0
+    prev.probeUntil = 0
+    console.log(
+      `auto-health: balance probe failed ${rec.key} (${cls.reason}, next ${Math.round(cooldown / 60000)}m)`
+    )
+    if (cirProbing && cirVerdict === 'match') tripCircuit(rec, cir, cls.reason, now, cfg, true)
+    return
+  }
   rec.exhausted = {
     source: 'error',
     reason: cls.reason,
@@ -652,8 +697,18 @@ function handleTransientFailure(rec, cls, now, cfg, rowTime) {
     if (verdict === 'match') {
       ex.probeStartedAt = 0
       ex.probeUntil = 0
-      ex.until = now + cfg.probeCooldownMs
-      console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
+      if (ex.source === 'quota') {
+        const tries = Math.min(4, (ex.balanceTries || 0) + 1)
+        const cooldown = balanceCooldownFor(tries, cfg)
+        ex.balanceTries = tries
+        ex.until = now + cooldown
+        console.log(
+          `auto-health: balance probe failed ${rec.key} (${cls.reason}, next ${Math.round(cooldown / 60000)}m)`
+        )
+      } else {
+        ex.until = now + cfg.probeCooldownMs
+        console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
+      }
     }
   }
   recordCircuitFail(rec, cls.reason, now, cfg, cls.immediate, rowTime)
@@ -798,7 +853,20 @@ export const strategies = {
       const rec = getSeatState(parsed.key, now)
 
       if (syncHostQuota(rec, seat, now, cfg)) {
-        blockedHost.push({ i, due: rec.exhausted ? rec.exhausted.until : now + cfg.probeCooldownMs })
+        // Host quota is authoritative, so the seat stays demoted; but once its balance probe is due
+        // it gets one real request, which is what notices a recharge or a reset early.
+        const ex = rec.exhausted
+        expireExhaustedProbe(rec, ex, now, cfg)
+        if (ex.probeStartedAt > 0) {
+          if (repromoteProbe(rec, now, cfg)) reprobing.push({ i, due: ex.probeUntil })
+          else waiting.push({ i, due: ex.probeUntil })
+          continue
+        }
+        if (now >= ex.until) {
+          probeCandidates.push({ i, due: ex.until })
+          continue
+        }
+        blockedHost.push({ i, due: ex.until })
         continue
       }
 
