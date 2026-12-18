@@ -837,3 +837,104 @@ test('an error-sourced eviction is not cleared by an unknown host quota', async 
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // error-exhausted
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // unknown quota does not clear it
 })
+
+test('a 402 that is not the balance probe does not push the balance ladder', async () => {
+  const mod = await fresh()
+  const opts = { balanceProbeMs: 100, probeCooldownMs: 60_000, probeInflightMs: 60_000 }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts) // evicted, next check in 100ms
+
+  // A concurrent request (or an older in-flight one) reports 402 while the seat cools: no probe has
+  // run yet, so the wait must stay at its base level.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, time: now + 5 }), opts)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+  await sleep(130)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // 100ms, not 200ms
+})
+
+test('a balance probe that answers 200 lets the seat serve while the host reading catches up', async () => {
+  const mod = await fresh()
+  const opts = {
+    balanceProbeMs: 100,
+    probePassGraceMs: 300,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 60_000,
+  }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  await sleep(130)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // balance probe
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 50 }), opts)
+
+  // seat.used still says 100: the seat serves through the grace window instead of being evicted
+  // again on the stale reading — and a real 200 it answers inside the grace does not end it either.
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  }
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 20 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  // Once the grace is over the stale reading benches it again.
+  await sleep(330)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+})
+
+test('a 402 during the balance grace ends it and benches the seat again', async () => {
+  const mod = await fresh()
+  const opts = {
+    balanceProbeMs: 100,
+    probePassGraceMs: 60_000,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 60_000,
+  }
+  const now = Date.now()
+  const seats = [
+    seat('sub', {
+      key: 'sub@alice@x',
+      account: true,
+      weight: 1e9,
+      known: true,
+      used: 100,
+      soon: [now + 3 * 86_400_000],
+    }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  await sleep(130)
+  const t0 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // balance probe
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 50 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // serving in grace
+
+  // A real request fails the same way the host warned about: the grace is over.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 402, time: t0 + 5 }), opts)
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  }
+})

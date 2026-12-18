@@ -1,6 +1,6 @@
-<img src="./auto-health.svg" width="96" height="96" alt="Auto Health">
+<img src="./auto health.svg" width="96" height="96" alt="Auto Health">
 
-# Auto Health (`middleware-auto-health`)
+# Auto Health (`middleware auto-health`)
 
 **Stall-aware, quota-evicting weighted routing middleware for [Magpie AI Gateway](https://github.com/yetone/magpie).**
 
@@ -41,7 +41,7 @@ Official Magpie seat keys are used:
 
 - **Graded fault penalties / 分级惩罚**（使用官方 `usageRow` 字段 `status`、`ms`、`output`、`reasoning`、`ttftMs`）：
 
-| Signal / 响应情况 | Classification / 判定 | Penalty / 惩罚分 |
+  Signal / 响应情况   Classification / 判定 | Penalty / 惩罚分 |
 |---|---|---|
 | `400 / 404 / 422` (client error) | Ignored / 忽略（不罚上游） | `0` |
 | `499` with `ms < 2500` (user cancel) | Ignored / 忽略（用户主动取消） | `0` |
