@@ -263,7 +263,7 @@ test('duplicate auth failures for the same trip do not double the backoff', asyn
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
 })
 
-test('circuit half-open probe is restored only by a matching 200, not late/stale rows', async () => {
+test('a probe is decided by any row started inside its window, however late it lands', async () => {
   const mod = await fresh()
   const opts = { circuitThreshold: 2, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
   const seats = [
@@ -277,20 +277,21 @@ test('circuit half-open probe is restored only by a matching 200, not late/stale
   const t0 = Date.now()
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
 
-  // Parallel request started after probe, and stale request started long before probe.
-  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 500 }), opts)
+  // A row started long before the window, and one started after the window closed, are other requests.
   mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 10_000 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 400_000 }), opts)
   // Probe is still in flight: bob (active) is ordered before waiting alice.
   for (let i = 0; i < 5; i++) {
     assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
   }
 
-  // The probe request's own row restores the circuit.
-  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 100 }), opts)
+  // A request that started mid-window (one that broke through session affinity, say) is the probe's
+  // own observation: its 200 closes the circuit even though it landed minutes later.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 25_000 }), opts)
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
 })
 
-test('402 exhaustion probe is restored only by a matching 200; other rows do not restore it', async () => {
+test('402 exhaustion probe takes a row started inside its window, not stale or post-window ones', async () => {
   const mod = await fresh()
   const opts = { probeCooldownMs: 50, circuitCooldownMs: 60_000, circuitThreshold: 2 }
   const seats = [
@@ -304,14 +305,16 @@ test('402 exhaustion probe is restored only by a matching 200; other rows do not
   const t0 = Date.now()
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
 
-  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 500 }), opts)
+  // Stale, post-window and other-seat rows leave the probe slot untouched.
   mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 10_000 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 400_000 }), opts)
   mod.onUsage(row({ provider: 'sub', account: 'bob@x', status: 200 }), opts)
   for (let i = 0; i < 5; i++) {
     assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
   }
 
-  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 - 100 }), opts)
+  // A row that started inside the window restores the seat.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: t0 + 20_000 }), opts)
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
 })
 
@@ -555,7 +558,7 @@ test('a stale 402 during a circuit probe does not extend its cooldown', async ()
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
 })
 
-test('a concurrent failure after the probe started does not decide the probe', async () => {
+test('a failure started after the probe window closed cannot consume the probe', async () => {
   const mod = await fresh()
   const opts = { circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
   const seats = [
@@ -568,9 +571,9 @@ test('a concurrent failure after the probe started does not decide the probe', a
   const probeAt = Date.now()
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
 
-  // A parallel request started after the probe fails: it is not the probe and must not trip again.
-  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502, time: probeAt + 1_000 }), opts)
-  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt - 100 }), opts)
+  // A request started after the window closed is not the probe: the probe slot is still open.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 502, time: probeAt + 400_000 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt + 25_000 }), opts)
   assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
 })
 
@@ -590,4 +593,135 @@ test('strategy always returns a valid permutation, including unknown seat shapes
     assertPermutation(strategy({}, seats), seats.length)
   }
   assert.deepEqual(strategy({}, [seat('only', { key: 'only' })]), [0])
+})
+
+test('a failure started inside the probe window reopens the circuit with the doubled backoff', async () => {
+  const mod = await fresh()
+  const opts = { circuitThreshold: 1, circuitCooldownMs: 300, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(340)
+  const probeAt = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+
+  // The probe's own request stalls: the circuit reopens and trips 2 doubles 300ms to 600ms.
+  mod.onUsage(
+    row({ provider: 'sub', account: 'alice@x', status: 499, ms: 30_000, output: 0, time: probeAt - 100 }),
+    opts
+  )
+  await sleep(400)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // still cooling
+  await sleep(300)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe again
+})
+
+test('an empty probe window keeps the base cooldown instead of doubling the backoff', async () => {
+  const mod = await fresh()
+  const opts = {
+    circuitThreshold: 1,
+    circuitCooldownMs: 100,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 30,
+  }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(140)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+  await sleep(60)
+  // No row started inside the window: the seat was never tried, so the backoff does not grow.
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+  await sleep(140)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // base cooldown, not 2x
+})
+
+test('a probe that answers 200 after its window closed still closes the circuit', async () => {
+  const mod = await fresh()
+  const opts = {
+    circuitThreshold: 1,
+    circuitCooldownMs: 40,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 60,
+  }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  const probeAt = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe started
+  await sleep(90)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // window closed empty
+
+  // The probe request answers 200 at last: it started inside the window, so it still counts.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: probeAt - 100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('a late row of an expired probe cannot decide the next probe', async () => {
+  const mod = await fresh()
+  const opts = {
+    circuitThreshold: 1,
+    circuitCooldownMs: 2200,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 40,
+  }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(2260)
+  const p1 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe 1 started
+  await sleep(60)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // probe 1 expired empty
+  await sleep(2260)
+  const p2 = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // probe 2 started
+
+  // A row that started inside probe 1's window is not probe 2's answer.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: p1 + 5 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // probe 2 in flight
+
+  // Probe 2's own row closes the circuit.
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 200, time: p2 - 50 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('a probing seat is re-promoted to the front, throttled and capped per window', async () => {
+  const mod = await fresh()
+  const opts = {
+    circuitThreshold: 1,
+    circuitCooldownMs: 40,
+    probeCooldownMs: 60_000,
+    probeInflightMs: 60_000,
+    probeRepromoteMs: 30,
+    probeRepromoteMax: 2,
+  }
+  const seats = [
+    seat('sub', { key: 'sub@alice@x', account: true, weight: 1e9 }),
+    seat('sub', { key: 'sub@bob@x', account: true, weight: 1 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+  mod.onUsage(row({ provider: 'sub', account: 'alice@x', status: 401 }), opts)
+  await sleep(70)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // promotion 1: the probe
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // inside the throttle interval
+  await sleep(45)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1]) // promotion 2: the cap
+  await sleep(45)
+  for (let i = 0; i < 5; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0]) // capped: waits it out
+  }
 })
