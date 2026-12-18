@@ -33,13 +33,19 @@ const MIN_PENALTY_KEEP = 0.05
 const PENALTY_ACTIVATE = 0.5
 const TTFT_ALPHA = 0.25
 const STALE_TTL_MS = 30 * 60 * 1000
-const PROBE_INFLIGHT_MS = 90 * 1000
-// A usage row's `time` is the request start time, captured before routing/strategy runs.
-// The probe request therefore has rowTime <= probeStartedAt; a row starting well before the probe
-// decision (still within this slack for routing latency) or after it (a parallel request) is not
-// accepted as the probe outcome.
+// A half-open probe stays in flight this long: real generations take minutes (a 505s answer was
+// seen in production), so a shorter window throws away a probe that is still answering.
+const PROBE_INFLIGHT_MS = 5 * 60 * 1000
+// A usage row's `time` is the request start time, captured before routing/strategy runs, so the
+// probe request's own row starts at or just before the probe decision (this slack covers routing
+// latency) and never after the window closed. Any row started inside the window is that window's
+// observation, however long it took to answer.
 const PROBE_START_SLACK_MS = 2000
-const PROBE_ROW_LATE_MS = 100
+// A probing seat is put back at the front of the order this often, at most this many times per
+// window: Magpie's session affinity can keep the first request after the probe decision on another
+// seat, and a seat that waits at the back gets no second chance before the window ends.
+const PROBE_REPROMOTE_MS = 15 * 1000
+const PROBE_REPROMOTE_MAX = 3
 const CIRCUIT_FAIL_DEDUP_MS = 1500
 const PRUNE_INTERVAL_MS = 60 * 1000
 
@@ -50,6 +56,9 @@ const DEFAULT_CFG = {
   ttftBaseMs: DEFAULT_TTFT_BASE_MS,
   circuitThreshold: DEFAULT_CIRCUIT_THRESHOLD,
   circuitCooldownMs: DEFAULT_CIRCUIT_COOLDOWN_MS,
+  probeInflightMs: PROBE_INFLIGHT_MS,
+  probeRepromoteMs: PROBE_REPROMOTE_MS,
+  probeRepromoteMax: PROBE_REPROMOTE_MAX,
 }
 let cachedOptionsRef = null
 let cachedCfg = DEFAULT_CFG
@@ -72,6 +81,9 @@ function resolveConfig(options) {
     ttftBaseMs: DEFAULT_CFG.ttftBaseMs,
     circuitThreshold: DEFAULT_CFG.circuitThreshold,
     circuitCooldownMs: DEFAULT_CFG.circuitCooldownMs,
+    probeInflightMs: DEFAULT_CFG.probeInflightMs,
+    probeRepromoteMs: DEFAULT_CFG.probeRepromoteMs,
+    probeRepromoteMax: DEFAULT_CFG.probeRepromoteMax,
   }
 
   const th = Number(options.exhaustedThreshold)
@@ -92,6 +104,12 @@ function resolveConfig(options) {
   if (Number.isFinite(cCdMin) && cCdMin > 0) next.circuitCooldownMs = cCdMin * 60 * 1000
   const cCdMs = Number(options.circuitCooldownMs)
   if (Number.isFinite(cCdMs) && cCdMs > 0) next.circuitCooldownMs = cCdMs
+  const pInflight = Number(options.probeInflightMs)
+  if (Number.isFinite(pInflight) && pInflight > 0) next.probeInflightMs = pInflight
+  const pReMs = Number(options.probeRepromoteMs)
+  if (Number.isFinite(pReMs) && pReMs >= 0) next.probeRepromoteMs = pReMs
+  const pReMax = Number(options.probeRepromoteMax)
+  if (Number.isFinite(pReMax) && pReMax >= 1) next.probeRepromoteMax = Math.floor(pReMax)
 
   cachedOptionsRef = options
   cachedCfg = next
@@ -369,9 +387,12 @@ function circuitCooldownFor(trips, cfg) {
   return Math.min(MAX_CIRCUIT_COOLDOWN_MS, cfg.circuitCooldownMs * Math.pow(2, trips - 1))
 }
 
-function tripCircuit(rec, c, reason, now, cfg, countTrip) {
+function tripCircuit(rec, c, reason, now, cfg, countTrip, cooldownMs) {
   if (countTrip) c.trips = Math.min(4, c.trips + 1)
-  const cooldown = circuitCooldownFor(Math.max(1, c.trips), cfg)
+  const cooldown =
+    Number.isFinite(cooldownMs) && cooldownMs > 0
+      ? cooldownMs
+      : circuitCooldownFor(Math.max(1, c.trips), cfg)
   c.fails++
   c.lastFailAt = now
   c.reason = reason
@@ -393,6 +414,11 @@ function recordCircuitFail(rec, reason, now, cfg, immediate, rowTime) {
       openedAt: 0,
       probeStartedAt: 0,
       probeUntil: 0,
+      lastProbeFrom: 0,
+      lastProbeUntil: 0,
+      promoteCount: 0,
+      lastPromoteAt: 0,
+      emptyProbes: 0,
       lastFailAt: 0,
       reason: '',
     }
@@ -407,10 +433,10 @@ function recordCircuitFail(rec, reason, now, cfg, immediate, rowTime) {
   if (gate > 0 && rowTime < gate - PROBE_START_SLACK_MS) return
 
   if (c.probeStartedAt > 0) {
-    // Only the probe request's own row may decide the probe. A concurrent request that started
-    // after the probe window is a different request and must not escalate the cooldown.
-    const verdict = probeRowVerdict(c.probeStartedAt, c.probeUntil, rowTime, now)
-    if (verdict !== 'other') tripCircuit(rec, c, reason, now, cfg, true)
+    // Only a request started inside the probe window may decide the probe; one that started
+    // before it (an older request) or after the window closed is a different request.
+    const verdict = probeRowVerdict(c.probeStartedAt, c.probeUntil, rowTime)
+    if (verdict === 'match') tripCircuit(rec, c, reason, now, cfg, true)
     return
   }
 
@@ -431,10 +457,14 @@ function recordCircuitFail(rec, reason, now, cfg, immediate, rowTime) {
   }
 }
 
+// No usage row started inside the probe window: the seat was never tried (session affinity kept
+// the requests on another seat) or it never answered. Nothing was learned about its health, so the
+// backoff does not grow: it is re-benched at the base cooldown and promoted again after that.
 function expireCircuitProbe(rec, c, now, cfg) {
   if (!(c.probeStartedAt > 0) || now <= c.probeUntil) return
+  c.emptyProbes++
   console.log(`auto-health: circuit probe timeout ${rec.key}`)
-  tripCircuit(rec, c, 'probe-timeout', now, cfg, true)
+  tripCircuit(rec, c, 'probe-timeout', now, cfg, false, cfg.circuitCooldownMs)
 }
 
 // ---------- Exhaustion state ----------
@@ -448,11 +478,10 @@ function expireExhaustedProbe(rec, ex, now, cfg) {
   console.log(`auto-health: exhausted probe timeout ${rec.key}`)
 }
 
-function probeRowVerdict(probeStartedAt, probeUntil, rowTime, now) {
+function probeRowVerdict(probeStartedAt, probeUntil, rowTime) {
   if (!(probeStartedAt > 0)) return 'none'
-  if (now > probeUntil) return 'expired'
   if (rowTime < probeStartedAt - PROBE_START_SLACK_MS) return 'other'
-  if (rowTime > probeStartedAt + PROBE_ROW_LATE_MS) return 'other'
+  if (rowTime > probeUntil) return 'other'
   return 'match'
 }
 
@@ -477,6 +506,10 @@ function syncHostQuota(rec, seat, now, cfg) {
         until,
         probeStartedAt: 0,
         probeUntil: 0,
+        lastProbeFrom: 0,
+        lastProbeUntil: 0,
+        promoteCount: 0,
+        lastPromoteAt: 0,
       }
       console.log(`auto-health: evicted ${rec.key} (${reason}, used=${used})`)
       return true
@@ -495,6 +528,10 @@ function syncHostQuota(rec, seat, now, cfg) {
       until,
       probeStartedAt: 0,
       probeUntil: 0,
+      lastProbeFrom: 0,
+      lastProbeUntil: 0,
+      promoteCount: 0,
+      lastPromoteAt: 0,
     }
     console.log(`auto-health: evicted ${rec.key} (resting)`)
     return true
@@ -503,30 +540,51 @@ function syncHostQuota(rec, seat, now, cfg) {
   return false
 }
 
-function startProbe(rec, now) {
-  const probeUntil = now + PROBE_INFLIGHT_MS
+function startProbe(rec, now, cfg) {
+  const probeUntil = now + cfg.probeInflightMs
   let started = false
-  if (rec.exhausted) {
-    rec.exhausted.probeStartedAt = now
-    rec.exhausted.probeUntil = probeUntil
-    started = true
-  }
-  if (rec.circuit && rec.circuit.openUntil > 0 && now >= rec.circuit.openUntil) {
-    rec.circuit.probeStartedAt = now
-    rec.circuit.probeUntil = probeUntil
+  for (const probe of [rec.exhausted, rec.circuit]) {
+    if (!probe) continue
+    if (probe === rec.circuit && !(probe.openUntil > 0 && now >= probe.openUntil)) continue
+    probe.probeStartedAt = now
+    probe.probeUntil = probeUntil
+    probe.lastProbeFrom = now
+    probe.lastProbeUntil = probeUntil
+    probe.promoteCount = 1 // the probe decision itself is the window's first promotion
+    probe.lastPromoteAt = now
     started = true
   }
   if (started) console.log(`auto-health: half-open probe ${rec.key}`)
+}
+
+// While a probe is in flight the seat is put back at the front now and then (throttled, capped per
+// window): Magpie's session affinity can keep the first request after the probe decision on the
+// conversation's cached seat, and a seat waiting at the back would never be tried again.
+function repromoteProbe(rec, now, cfg) {
+  let promoted = false
+  for (const probe of [rec.exhausted, rec.circuit]) {
+    if (!probe || !(probe.probeStartedAt > 0)) continue
+    if (probe.promoteCount >= cfg.probeRepromoteMax) continue
+    if (now - probe.lastPromoteAt < cfg.probeRepromoteMs) continue
+    probe.promoteCount++
+    probe.lastPromoteAt = now
+    promoted = true
+  }
+  return promoted
 }
 
 function maybeRestoreOnSuccess(rec, rowTime, now, cfg) {
   const ex = rec.exhausted
   if (ex) {
     if (ex.probeStartedAt > 0) {
-      if (probeRowVerdict(ex.probeStartedAt, ex.probeUntil, rowTime, now) === 'match') {
+      if (probeRowVerdict(ex.probeStartedAt, ex.probeUntil, rowTime) === 'match') {
         rec.exhausted = null
         console.log(`auto-health: restored ${rec.key} (probe 200)`)
       }
+    } else if (probeRowVerdict(ex.lastProbeFrom, ex.lastProbeUntil, rowTime) === 'match') {
+      // The probe answered 200 after its window closed: still this seat's own answer.
+      rec.exhausted = null
+      console.log(`auto-health: restored ${rec.key} (late-probe-200)`)
     } else if (now >= ex.until && rowTime >= ex.since) {
       rec.exhausted = null
       console.log(`auto-health: restored ${rec.key} (recovered 200)`)
@@ -535,10 +593,15 @@ function maybeRestoreOnSuccess(rec, rowTime, now, cfg) {
   const c = rec.circuit
   if (c) {
     if (c.probeStartedAt > 0) {
-      if (probeRowVerdict(c.probeStartedAt, c.probeUntil, rowTime, now) === 'match') {
+      if (probeRowVerdict(c.probeStartedAt, c.probeUntil, rowTime) === 'match') {
         rec.circuit = null
         console.log(`auto-health: circuit closed ${rec.key} (probe 200)`)
       }
+    } else if (probeRowVerdict(c.lastProbeFrom, c.lastProbeUntil, rowTime) === 'match') {
+      // A probe that timed out answering 200 late still closes the circuit (its trips reset with
+      // the record), rather than leaving a healthy seat benched until its cooldown runs out.
+      rec.circuit = null
+      console.log(`auto-health: circuit closed ${rec.key} (late-probe-200)`)
     } else if (now >= c.openUntil && rowTime >= c.openedAt) {
       rec.circuit = null
       console.log(`auto-health: circuit closed ${rec.key} (recovered 200)`)
@@ -553,10 +616,10 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   const wasProbing = !!(prev && prev.probeStartedAt > 0)
   const cirProbing = !!(cir && cir.probeStartedAt > 0)
   const exVerdict = wasProbing
-    ? probeRowVerdict(prev.probeStartedAt, prev.probeUntil, rowTime, now)
+    ? probeRowVerdict(prev.probeStartedAt, prev.probeUntil, rowTime)
     : 'none'
   const cirVerdict = cirProbing
-    ? probeRowVerdict(cir.probeStartedAt, cir.probeUntil, rowTime, now)
+    ? probeRowVerdict(cir.probeStartedAt, cir.probeUntil, rowTime)
     : 'none'
   // A 402 that belongs to another request must not decide an in-flight probe: not the
   // exhaustion probe's slot, and not the circuit probe's cooldown.
@@ -569,11 +632,15 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
     until,
     probeStartedAt: 0,
     probeUntil: 0,
+    lastProbeFrom: 0,
+    lastProbeUntil: 0,
+    promoteCount: 0,
+    lastPromoteAt: 0,
   }
   if (!prev || prev.reason !== cls.reason || wasProbing) {
     console.log(`auto-health: exhausted ${rec.key} (${cls.reason}${wasProbing ? ', probe failed' : ''})`)
   }
-  if (cirProbing && cirVerdict !== 'other') {
+  if (cirProbing && cirVerdict === 'match') {
     tripCircuit(rec, cir, cls.reason, now, cfg, true)
   }
 }
@@ -581,8 +648,8 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
 function handleTransientFailure(rec, cls, now, cfg, rowTime) {
   const ex = rec.exhausted
   if (ex && ex.probeStartedAt > 0) {
-    const verdict = probeRowVerdict(ex.probeStartedAt, ex.probeUntil, rowTime, now)
-    if (verdict !== 'other') {
+    const verdict = probeRowVerdict(ex.probeStartedAt, ex.probeUntil, rowTime)
+    if (verdict === 'match') {
       ex.probeStartedAt = 0
       ex.probeUntil = 0
       ex.until = now + cfg.probeCooldownMs
@@ -713,7 +780,8 @@ export const strategies = {
     maybePrune(now, cfg)
 
     const active = []
-    const waiting = [] // a half-open probe is already in flight on this seat
+    const waiting = [] // a half-open probe is in flight and this call leaves it waiting
+    const reprobing = [] // a probe in flight that is put back at the front of this order
     const probeCandidates = [] // cooldown elapsed, ready for the single half-open probe
     const readyWaiting = [] // also due, but not chosen for the single probe slot
     const blockedCooling = [] // circuit cooling or error-exhausted cooling
@@ -754,7 +822,11 @@ export const strategies = {
           exProbing ? rec.exhausted.probeUntil : 0,
           cirProbing ? rec.circuit.probeUntil : 0
         )
-        waiting.push({ i, due: until })
+        // The first request after the probe decision may be kept on its cached seat by Magpie's
+        // session affinity, so a probing seat is put back at the front now and then (throttled and
+        // capped per window) instead of waiting at the back for the whole window.
+        if (repromoteProbe(rec, now, cfg)) reprobing.push({ i, due: until })
+        else waiting.push({ i, due: until })
         continue
       }
 
@@ -780,13 +852,19 @@ export const strategies = {
     }
 
     probeCandidates.sort((a, b) => a.due - b.due || a.i - b.i)
+    reprobing.sort((a, b) => a.due - b.due || a.i - b.i)
     blockedCooling.sort((a, b) => a.due - b.due || a.i - b.i)
     blockedHost.sort((a, b) => a.due - b.due || a.i - b.i)
 
     let chosen = null
     if (probeCandidates.length > 0) {
       chosen = probeCandidates.shift()
-    } else if (active.length === 0 && waiting.length === 0 && blockedCooling.length > 0) {
+    } else if (
+      active.length === 0 &&
+      waiting.length === 0 &&
+      reprobing.length === 0 &&
+      blockedCooling.length > 0
+    ) {
       // Nothing can serve: fail-open on the earliest cooling seat. Host-quota-blocked seats stay
       // last because host quota is authoritative and refreshes on its own.
       chosen = blockedCooling.shift()
@@ -795,7 +873,7 @@ export const strategies = {
     if (chosen) {
       const parsed = parseSeatKey(seats[chosen.i] && seats[chosen.i].key)
       const rec = parsed ? seatStates.get(parsed.key.toLowerCase()) : null
-      if (rec) startProbe(rec, now)
+      if (rec) startProbe(rec, now, cfg)
     }
 
     readyWaiting.push(...probeCandidates)
@@ -819,6 +897,7 @@ export const strategies = {
 
     const order = []
     if (chosen) order.push(chosen.i)
+    for (const w of reprobing) order.push(w.i)
     order.push(...weightedShuffle(weightedActive))
     for (const w of waiting) order.push(w.i)
     readyWaiting.sort((a, b) => a.due - b.due || a.i - b.i)
