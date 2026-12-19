@@ -1,6 +1,6 @@
 {
   "name": "middleware-auto-health",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Auto Health — Stall-aware, quota-evicting weighted routing middleware for Magpie AI Gateway",
   "type": "module",
   "files": [
@@ -34,7 +34,7 @@
   },
   "magpie": {
     "name": "Auto Health",
-    "icon": "./auto-health.svg",
+    "icon": "https://raw.githubusercontent.com/zhanglove2003/magpie-middleware-auto-health/main/auto-health.svg",
     "middleware": "./auto-health.middleware.js",
     "summary": {
       "en": "Per-seat health routing: demote exhausted or failing accounts until they recover, with stall-aware decay, half-open probes and TTFT weighting",
@@ -46,7 +46,12 @@
       "halfLifeMin": 3,
       "ttftBaseMs": 4000,
       "circuitThreshold": 2,
-      "circuitCooldownMin": 3
+      "circuitCooldownMin": 3,
+      "balanceProbeMin": 15,
+      "probePassGraceMin": 5,
+      "probeInflightMs": 300000,
+      "probeRepromoteMs": 15000,
+      "probeRepromoteMax": 3
     }
   }
 }
