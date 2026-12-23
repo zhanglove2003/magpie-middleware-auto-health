@@ -18,12 +18,13 @@
 //    empty 200) trip after circuitThreshold consecutive failures; exponential backoff; a single
 //    half-open probe is promoted to the front after cooldown and only that probe's 200 restores.
 // 4. Per-seat (account / API key) isolation: a success or failure on one seat never mutates another.
-// 5. Severity-graded penalty with exponential decay + EWMA TTFT speed weighting + latency guard.
+// 5. Severity-graded penalty with exponential decay + EWMA TTFT & Decode TPS weighting + guards.
 
 const DEFAULT_EXHAUSTED_THRESHOLD = 99.5
 const DEFAULT_PROBE_COOLDOWN_MS = 60 * 60 * 1000
 const DEFAULT_HALF_LIFE_MS = 3 * 60 * 1000
 const DEFAULT_TTFT_BASE_MS = 4000
+const DEFAULT_TPS_BASE = 100
 const DEFAULT_CIRCUIT_THRESHOLD = 2
 const DEFAULT_CIRCUIT_COOLDOWN_MS = 3 * 60 * 1000
 const MAX_CIRCUIT_COOLDOWN_MS = 15 * 60 * 1000
@@ -32,6 +33,10 @@ const MAX_PENALTY = 10
 const MIN_PENALTY_KEEP = 0.05
 const PENALTY_ACTIVATE = 0.5
 const TTFT_ALPHA = 0.25
+const TPS_ALPHA = 0.25
+const MIN_TPS_TOKENS = 50
+const MIN_TPS_DECODE_MS = 300
+const MAX_SAMPLE_TPS = 2000
 const STALE_TTL_MS = 30 * 60 * 1000
 // A half-open probe stays in flight this long: real generations take minutes (a 505s answer was
 // seen in production), so a shorter window throws away a probe that is still answering.
@@ -63,6 +68,7 @@ const DEFAULT_CFG = {
   probeCooldownMs: DEFAULT_PROBE_COOLDOWN_MS,
   halfLifeMs: DEFAULT_HALF_LIFE_MS,
   ttftBaseMs: DEFAULT_TTFT_BASE_MS,
+  tpsBase: DEFAULT_TPS_BASE,
   circuitThreshold: DEFAULT_CIRCUIT_THRESHOLD,
   circuitCooldownMs: DEFAULT_CIRCUIT_COOLDOWN_MS,
   probeInflightMs: PROBE_INFLIGHT_MS,
@@ -90,6 +96,7 @@ function resolveConfig(options) {
     probeCooldownMs: DEFAULT_CFG.probeCooldownMs,
     halfLifeMs: DEFAULT_CFG.halfLifeMs,
     ttftBaseMs: DEFAULT_CFG.ttftBaseMs,
+    tpsBase: DEFAULT_CFG.tpsBase,
     circuitThreshold: DEFAULT_CFG.circuitThreshold,
     circuitCooldownMs: DEFAULT_CFG.circuitCooldownMs,
     probeInflightMs: DEFAULT_CFG.probeInflightMs,
@@ -111,6 +118,15 @@ function resolveConfig(options) {
   if (Number.isFinite(hlMs) && hlMs > 0) next.halfLifeMs = hlMs
   const ttft = Number(options.ttftBaseMs)
   if (Number.isFinite(ttft) && ttft >= 200) next.ttftBaseMs = ttft
+  if (
+    options.tpsBase !== undefined &&
+    options.tpsBase !== null &&
+    options.tpsBase !== '' &&
+    typeof options.tpsBase !== 'boolean'
+  ) {
+    const tps = Number(options.tpsBase)
+    if (Number.isFinite(tps) && tps >= 0) next.tpsBase = tps
+  }
   const cTh = Number(options.circuitThreshold)
   if (Number.isFinite(cTh) && cTh >= 0) next.circuitThreshold = Math.floor(cTh)
   const cCdMin = Number(options.circuitCooldownMin)
@@ -213,6 +229,7 @@ function getSeatState(key, now) {
       penalty: 0,
       lastAt: now,
       ewmaTtft: null,
+      ewmaTps: null,
       penalized: false,
       exhausted: null,
       circuit: null,
@@ -249,7 +266,7 @@ function adoptUnboundAlias(plainKey, providerLower, marker) {
   if (match === null) return
   const plainLower = plainKey.toLowerCase()
   const existing = seatStates.get(plainLower)
-  if (existing && (existing.exhausted || existing.circuit || existing.penalty > 0 || existing.ewmaTtft != null)) {
+  if (existing && (existing.exhausted || existing.circuit || existing.penalty > 0 || existing.ewmaTtft != null || existing.ewmaTps != null)) {
     return
   }
   const rec = seatStates.get(match)
@@ -333,6 +350,7 @@ function decayPenalty(rec, now, cfg) {
   if (dt > STALE_TTL_MS) {
     rec.penalty = 0
     rec.ewmaTtft = null
+    rec.ewmaTps = null
     rec.penalized = false
   } else if (dt > 0) {
     const decayed = rec.penalty * Math.pow(0.5, dt / cfg.halfLifeMs)
@@ -350,6 +368,10 @@ function updateStat(rec, cls, now, cfg) {
     if (cls.ttft != null && cls.ttft > 0) {
       rec.ewmaTtft =
         rec.ewmaTtft == null ? cls.ttft : rec.ewmaTtft * (1 - TTFT_ALPHA) + cls.ttft * TTFT_ALPHA
+    }
+    if (cls.tps != null && cls.tps > 0) {
+      rec.ewmaTps =
+        rec.ewmaTps == null ? cls.tps : rec.ewmaTps * (1 - TPS_ALPHA) + cls.tps * TPS_ALPHA
     }
   } else if (cls.kind === 'fail' || cls.kind === 'empty' || cls.kind === 'exhausted') {
     rec.penalty = Math.min(MAX_PENALTY, rec.penalty + cls.delta)
@@ -373,6 +395,16 @@ function evaluateSeat(rec, now, cfg) {
     if (ttft > cfg.ttftBaseMs * 3) {
       const slowRatio = Math.min(3, ttft / (cfg.ttftBaseMs * 3))
       penalty += (slowRatio - 1) * 1.2
+    }
+  }
+  const tps = rec.ewmaTps
+  if (cfg.tpsBase > 0 && tps != null && tps > 0) {
+    const tpsRatio = tps / cfg.tpsBase
+    const tpsFactor = Math.max(0.35, Math.min(1.5, Math.pow(tpsRatio, 0.6)))
+    speedFactor = Math.max(0.2, Math.min(2.0, speedFactor * tpsFactor))
+    // Throughput guard: softly penalize consistently slow decoders (< 40% of tpsBase)
+    if (tpsRatio < 0.4) {
+      penalty += Math.min(1.2, (0.4 - tpsRatio) * 3.5)
     }
   }
   return { penalty, speedFactor }
@@ -788,10 +820,16 @@ function classifyUsage(row) {
   const ttft = rawTtft > 0 ? rawTtft : ms > 0 ? ms : null
 
   if (status === 200) {
-    if (output <= 0 && reasoning <= 0) {
-      return { kind: 'empty', delta: 0.8, ttft: null, reason: 'empty-200', immediate: false }
+    const totalOut = Math.max(0, output) + Math.max(0, reasoning)
+    if (totalOut <= 0) {
+      return { kind: 'empty', delta: 0.8, ttft: null, tps: null, reason: 'empty-200', immediate: false }
     }
-    return { kind: 'ok', delta: 0, ttft, reason: 'ok', immediate: false }
+    const decodeMs = rawTtft > 0 ? ms - rawTtft : 0
+    const tps =
+      totalOut >= MIN_TPS_TOKENS && decodeMs >= MIN_TPS_DECODE_MS
+        ? Math.min(MAX_SAMPLE_TPS, totalOut / (decodeMs / 1000))
+        : null
+    return { kind: 'ok', delta: 0, ttft, tps, reason: 'ok', immediate: false }
   }
 
   if (status === 402) {
@@ -843,7 +881,7 @@ function maybePrune(now, cfg) {
   for (const [lk, rec] of seatStates) {
     if (rec.exhausted || rec.circuit) continue
     decayPenalty(rec, now, cfg)
-    if (rec.penalty === 0 && rec.ewmaTtft == null && now - rec.lastSeenAt > STALE_TTL_MS) {
+    if (rec.penalty === 0 && rec.ewmaTtft == null && rec.ewmaTps == null && now - rec.lastSeenAt > STALE_TTL_MS) {
       seatStates.delete(lk)
     }
   }
