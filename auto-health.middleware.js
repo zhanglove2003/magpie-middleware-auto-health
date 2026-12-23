@@ -36,6 +36,7 @@ const TTFT_ALPHA = 0.25
 const TPS_ALPHA = 0.25
 const MIN_TPS_TOKENS = 50
 const MIN_TPS_DECODE_MS = 300
+const MAX_SAMPLE_TPS = 2000
 const STALE_TTL_MS = 30 * 60 * 1000
 // A half-open probe stays in flight this long: real generations take minutes (a 505s answer was
 // seen in production), so a shorter window throws away a probe that is still answering.
@@ -117,8 +118,15 @@ function resolveConfig(options) {
   if (Number.isFinite(hlMs) && hlMs > 0) next.halfLifeMs = hlMs
   const ttft = Number(options.ttftBaseMs)
   if (Number.isFinite(ttft) && ttft >= 200) next.ttftBaseMs = ttft
-  const tps = Number(options.tpsBase)
-  if (Number.isFinite(tps) && tps >= 0) next.tpsBase = tps
+  if (
+    options.tpsBase !== undefined &&
+    options.tpsBase !== null &&
+    options.tpsBase !== '' &&
+    typeof options.tpsBase !== 'boolean'
+  ) {
+    const tps = Number(options.tpsBase)
+    if (Number.isFinite(tps) && tps >= 0) next.tpsBase = tps
+  }
   const cTh = Number(options.circuitThreshold)
   if (Number.isFinite(cTh) && cTh >= 0) next.circuitThreshold = Math.floor(cTh)
   const cCdMin = Number(options.circuitCooldownMin)
@@ -819,7 +827,7 @@ function classifyUsage(row) {
     const decodeMs = rawTtft > 0 ? ms - rawTtft : 0
     const tps =
       totalOut >= MIN_TPS_TOKENS && decodeMs >= MIN_TPS_DECODE_MS
-        ? totalOut / (decodeMs / 1000)
+        ? Math.min(MAX_SAMPLE_TPS, totalOut / (decodeMs / 1000))
         : null
     return { kind: 'ok', delta: 0, ttft, tps, reason: 'ok', immediate: false }
   }

@@ -1068,3 +1068,59 @@ test('reasoning-only tokens count toward decode TPS weighting', async () => {
   }
   assert.ok(reasonFirst >= 225, `expected fast reasoning seat to win >=75% of draws, got ${reasonFirst}/300`)
 })
+
+test('tpsBase null, empty string, or false fall back to default instead of disabling', async () => {
+  for (const rawTpsBase of [null, '', false]) {
+    const mod = await fresh()
+    const opts = { ttftBaseMs: 1500, tpsBase: rawTpsBase }
+    const seats = [
+      seat('sub', { key: 'sub@slow@x', account: true, weight: 5 }),
+      seat('sub', { key: 'sub@fast@x', account: true, weight: 5 }),
+    ]
+    mod.strategies['weight-health']({}, seats, opts)
+
+    for (let i = 0; i < 4; i++) {
+      mod.onUsage(row({ provider: 'sub', account: 'slow@x', status: 200, output: 100, ttftMs: 1000, ms: 5000 }), opts)
+      mod.onUsage(row({ provider: 'sub', account: 'fast@x', status: 200, output: 500, ttftMs: 1000, ms: 3000 }), opts)
+    }
+
+    let fastFirst = 0
+    for (let i = 0; i < 300; i++) {
+      const order = mod.strategies['weight-health']({}, seats, opts)
+      if (order[0] === 1) fastFirst++
+    }
+    assert.ok(
+      fastFirst >= 225,
+      `expected tpsBase=${JSON.stringify(rawTpsBase)} to keep default 100 and favor fast seat, got ${fastFirst}/300`
+    )
+  }
+})
+
+test('extreme decode TPS samples are clamped at MAX_SAMPLE_TPS (2000)', async () => {
+  const mod = await fresh()
+  const opts = { ttftBaseMs: 1500, tpsBase: 100 }
+  const seats = [
+    seat('sub', { key: 'sub@extreme@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@capped@x', account: true, weight: 5 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  // extreme: 5000 / 0.35s = ~14285 tok/s raw; capped: 700 / 0.35s = exactly 2000 tok/s.
+  mod.onUsage(row({ provider: 'sub', account: 'extreme@x', status: 200, output: 5000, ttftMs: 1000, ms: 1350 }), opts)
+  mod.onUsage(row({ provider: 'sub', account: 'capped@x', status: 200, output: 700, ttftMs: 1000, ms: 1350 }), opts)
+
+  // Decay both with identical 100 tok/s samples. If extreme was NOT clamped at 2000, its EWMA
+  // stays far above 150 (maxed tpsFactor=1.5) while capped decays quickly and loses heavily.
+  for (let i = 0; i < 8; i++) {
+    mod.onUsage(row({ provider: 'sub', account: 'extreme@x', status: 200, output: 100, ttftMs: 1000, ms: 2000 }), opts)
+    mod.onUsage(row({ provider: 'sub', account: 'capped@x', status: 200, output: 100, ttftMs: 1000, ms: 2000 }), opts)
+  }
+
+  let extremeFirst = 0
+  for (let i = 0; i < 300; i++) {
+    const order = mod.strategies['weight-health']({}, seats, opts)
+    if (order[0] === 0) extremeFirst++
+  }
+  // Exact clamp parity yields ~50/50 draws.
+  assert.ok(extremeFirst > 110 && extremeFirst < 190, `expected clamped extreme sample to match 2000 tok/s decay, got ${extremeFirst}/300`)
+})

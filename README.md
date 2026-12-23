@@ -64,7 +64,8 @@ Official Magpie seat keys are used:
 ### 4. EWMA TTFT & Decode TPS Weighting / 首字延迟与解码吞吐加权
 
 - Tracks per-seat TTFT with EWMA (`α = 0.25`) and applies a speed multiplier `clamp((ttftBaseMs / ttft)^0.75, 0.25, 1.5)`, baseline `4000ms`; responses with `ttft > 3 × ttftBaseMs` also receive a latency-guard penalty.
-- Tracks per-seat **decode TPS** (`(output + reasoning) / ((ms - ttftMs) / 1000)`, filtered to `totalOut >= 50` and `decodeMs >= 300ms` with valid `ttftMs`) via EWMA (`α = 0.25`), multiplying `speedFactor` by `clamp((ewmaTps / tpsBase)^0.6, 0.35, 1.5)` (final `speedFactor` clamped to `[0.2, 2.0]`). Consistently slow decoders below `0.4 × tpsBase` also receive a soft throughput-guard penalty (up to `+1.2`). Set `tpsBase: 0` to disable throughput weighting.
+- Tracks per-seat **decode TPS** (`(output + reasoning) / ((ms - ttftMs) / 1000)`, filtered to `totalOut >= 50` and `decodeMs >= 300ms` with valid `ttftMs`, each sample capped at `2000 tok/s`) via EWMA (`α = 0.25`), multiplying `speedFactor` by `clamp((ewmaTps / tpsBase)^0.6, 0.35, 1.5)` (final `speedFactor` clamped to `[0.2, 2.0]`). Consistently slow decoders below `0.4 × tpsBase` also receive a soft throughput-guard penalty (up to `+1.2`). Set `tpsBase: 0` to disable throughput weighting.
+  - **Tip for slower heavy/reasoning model pools** (e.g. typical decode rate `25–40 tok/s`): lower `tpsBase` to match the pool's normal throughput (or set `tpsBase: 0` to disable) to avoid brief cold-start traffic skew between unsampled seats and already-sampled ones. / 对于正常解码速率较低的重模型或满血推理模型池（如平均 `25–40 tok/s`），建议将 `tpsBase` 调低至该模型的典型吞吐（或设为 `0` 关闭），避免冷启动阶段新节点相对已采样节点出现短暂流量倾斜。
 - Weighted random ordering respects configured seat `weight`; penalty is normalized relative to the healthiest active seat so weight ratios remain intact instead of collapsing to uniform random.
 
 ---

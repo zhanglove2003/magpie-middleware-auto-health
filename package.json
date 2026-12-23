@@ -45,6 +45,7 @@
       "probeCooldownMin": 60,
       "halfLifeMin": 3,
       "ttftBaseMs": 4000,
+      "tpsBase": 100,
       "circuitThreshold": 2,
       "circuitCooldownMin": 3,
       "balanceProbeMin": 15,
