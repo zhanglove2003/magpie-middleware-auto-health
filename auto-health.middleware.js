@@ -19,6 +19,9 @@
 //    half-open probe is promoted to the front after cooldown and only that probe's 200 restores.
 // 4. Per-seat (account / API key) isolation: a success or failure on one seat never mutates another.
 // 5. Severity-graded penalty with exponential decay + EWMA TTFT & Decode TPS weighting + guards.
+// 6. Optional account-order routing (`orderMode: 'account'`): the healthy tier follows the
+//    configured seat order, so the first healthy account takes the traffic and later accounts are
+//    only used once it is demoted.
 
 const DEFAULT_EXHAUSTED_THRESHOLD = 99.5
 const DEFAULT_PROBE_COOLDOWN_MS = 60 * 60 * 1000
@@ -60,6 +63,10 @@ const MAX_BALANCE_PROBE_MS = 120 * 60 * 1000
 // quota reading (polled, not taken from the reply) catches up; without it the stale reading would
 // evict the seat again on the very next routing decision.
 const DEFAULT_PROBE_PASS_GRACE_MS = 5 * 60 * 1000
+// Healthy-tier ordering. 'weighted' shuffles by weight x speed x health; 'account' emits the
+// configured seat order so health only decides whether a seat is in the healthy tier at all.
+const ORDER_MODE_WEIGHTED = 'weighted'
+const ORDER_MODE_ACCOUNT = 'account'
 const CIRCUIT_FAIL_DEDUP_MS = 1500
 const PRUNE_INTERVAL_MS = 60 * 1000
 
@@ -76,6 +83,7 @@ const DEFAULT_CFG = {
   probeRepromoteMax: PROBE_REPROMOTE_MAX,
   balanceProbeMs: DEFAULT_BALANCE_PROBE_MS,
   probePassGraceMs: DEFAULT_PROBE_PASS_GRACE_MS,
+  orderMode: ORDER_MODE_WEIGHTED,
 }
 let cachedOptionsRef = null
 let cachedCfg = DEFAULT_CFG
@@ -104,6 +112,7 @@ function resolveConfig(options) {
     probeRepromoteMax: DEFAULT_CFG.probeRepromoteMax,
     balanceProbeMs: DEFAULT_CFG.balanceProbeMs,
     probePassGraceMs: DEFAULT_CFG.probePassGraceMs,
+    orderMode: DEFAULT_CFG.orderMode,
   }
 
   const th = Number(options.exhaustedThreshold)
@@ -147,6 +156,9 @@ function resolveConfig(options) {
   if (Number.isFinite(gMin) && gMin > 0) next.probePassGraceMs = gMin * 60 * 1000
   const gMs = Number(options.probePassGraceMs)
   if (Number.isFinite(gMs) && gMs >= 0) next.probePassGraceMs = gMs
+  // Only the exact 'account' mode is accepted (case/space tolerant); anything else stays weighted.
+  const om = typeof options.orderMode === 'string' ? options.orderMode.trim().toLowerCase() : ''
+  if (om === ORDER_MODE_ACCOUNT) next.orderMode = ORDER_MODE_ACCOUNT
 
   cachedOptionsRef = options
   cachedCfg = next
@@ -1073,7 +1085,15 @@ export const strategies = {
     const order = []
     if (chosen) order.push(chosen.i)
     for (const w of reprobing) order.push(w.i)
-    order.push(...weightedShuffle(weightedActive))
+    if (cfg.orderMode === ORDER_MODE_ACCOUNT) {
+      // Account-order mode: the healthy tier keeps the configured seat order. Health still decides
+      // membership of the tier (demoted seats live in the tiers below), but seat weight, TTFT and
+      // decode TPS never reorder the healthy seats.
+      active.sort((a, b) => a.i - b.i)
+      for (const it of active) order.push(it.i)
+    } else {
+      order.push(...weightedShuffle(weightedActive))
+    }
     for (const w of waiting) order.push(w.i)
     readyWaiting.sort((a, b) => a.due - b.due || a.i - b.i)
     for (const w of readyWaiting) order.push(w.i)

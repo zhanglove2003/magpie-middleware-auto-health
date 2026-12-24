@@ -1124,3 +1124,94 @@ test('extreme decode TPS samples are clamped at MAX_SAMPLE_TPS (2000)', async ()
   // Exact clamp parity yields ~50/50 draws.
   assert.ok(extremeFirst > 110 && extremeFirst < 190, `expected clamped extreme sample to match 2000 tok/s decay, got ${extremeFirst}/300`)
 })
+
+test('orderMode=account returns the healthy tier in configured account order', async () => {
+  const mod = await fresh()
+  const opts = { orderMode: 'account', ttftBaseMs: 4000, tpsBase: 100, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@a@x', account: true, weight: 1 }),
+    seat('sub', { key: 'sub@b@x', account: true, weight: 50 }),
+    seat('sub', { key: 'sub@c@x', account: true, weight: 1000 }),
+  ]
+  mod.strategies['weight-health']({}, seats, opts)
+
+  // Skew everything the weighted mode uses: a is slow and penalized, c is fast and heavy.
+  for (let i = 0; i < 6; i++) {
+    mod.onUsage(row({ provider: 'sub', account: 'a@x', status: 200, output: 100, ttftMs: 3000, ms: 6000 }), opts)
+    mod.onUsage(row({ provider: 'sub', account: 'c@x', status: 200, output: 800, ttftMs: 200, ms: 700 }), opts)
+  }
+
+  for (let i = 0; i < 100; i++) {
+    assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1, 2])
+  }
+})
+
+test('orderMode=account skips a demoted first account and restores it after recovery', async () => {
+  const mod = await fresh()
+  const opts = { orderMode: 'account', circuitThreshold: 1, circuitCooldownMs: 40, probeCooldownMs: 60_000 }
+  const seats = [
+    seat('sub', { key: 'sub@a@x', account: true, weight: 5 }),
+    seat('sub', { key: 'sub@b@x', account: true, weight: 5 }),
+  ]
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+
+  // A 401 trips the first account's breaker: the second account takes over deterministically.
+  mod.onUsage(row({ provider: 'sub', account: 'a@x', status: 401 }), opts)
+  for (let i = 0; i < 20; i++) assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [1, 0])
+
+  // Once the cooldown elapses, the first account gets the single half-open probe slot at the front.
+  await sleep(70)
+  assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  const probeAt = Date.now()
+
+  // The probe answered 200: the first account is back at the front for good.
+  mod.onUsage(row({ provider: 'sub', account: 'a@x', status: 200, time: probeAt - 100 }), opts)
+  for (let i = 0; i < 50; i++) assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+})
+
+test('orderMode=account keeps host-quota demotion authoritative and restores the earlier account', async () => {
+  const mod = await fresh()
+  const opts = { orderMode: 'account', probeCooldownMs: 60_000 }
+  const future = Date.now() + 3_600_000
+  const exhausted = [
+    seat('sub', { key: 'sub@a@x', account: true, weight: 1e9, known: true, used: 100, soon: [future] }),
+    seat('sub', { key: 'sub@b@x', account: true, weight: 1, known: true, used: 10, soon: [future] }),
+  ]
+  for (let i = 0; i < 20; i++) assert.deepEqual(mod.strategies['weight-health']({}, exhausted, opts), [1, 0])
+
+  const restored = [
+    seat('sub', { key: 'sub@a@x', account: true, weight: 1e9, known: true, used: 40, soon: [future] }),
+    seat('sub', { key: 'sub@b@x', account: true, weight: 1, known: true, used: 10, soon: [future] }),
+  ]
+  for (let i = 0; i < 20; i++) assert.deepEqual(mod.strategies['weight-health']({}, restored, opts), [0, 1])
+})
+
+test('orderMode is case-insensitive and falls back to weighted for any other value', async () => {
+  for (const raw of ['account', 'ACCOUNT', ' Account ']) {
+    const mod = await fresh()
+    const opts = { orderMode: raw, probeCooldownMs: 60_000 }
+    const seats = [
+      seat('sub', { key: 'sub@a@x', account: true, weight: 1 }),
+      seat('sub', { key: 'sub@b@x', account: true, weight: 1000 }),
+    ]
+    for (let i = 0; i < 20; i++) assert.deepEqual(mod.strategies['weight-health']({}, seats, opts), [0, 1])
+  }
+
+  for (const raw of ['', '   ', 'random', null, undefined, true, 1, {}]) {
+    const mod = await fresh()
+    const opts = { orderMode: raw, probeCooldownMs: 60_000 }
+    const seats = [
+      seat('sub', { key: 'sub@a@x', account: true, weight: 1 }),
+      seat('sub', { key: 'sub@b@x', account: true, weight: 1000 }),
+    ]
+    mod.strategies['weight-health']({}, seats, opts)
+    let bFirst = 0
+    for (let i = 0; i < 200; i++) {
+      const order = mod.strategies['weight-health']({}, seats, opts)
+      assertPermutation(order, 2)
+      if (order[0] === 1) bFirst++
+    }
+    // Weight 1000 vs 1: the weighted mode lets b lead almost every draw, account order never would.
+    assert.ok(bFirst > 150, `orderMode=${JSON.stringify(raw)} must stay weighted, got bFirst=${bFirst}/200`)
+  }
+})

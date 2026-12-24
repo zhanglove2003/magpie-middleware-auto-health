@@ -52,7 +52,8 @@
       "probePassGraceMin": 5,
       "probeInflightMs": 300000,
       "probeRepromoteMs": 15000,
-      "probeRepromoteMax": 3
+      "probeRepromoteMax": 3,
+      "orderMode": "weighted"
     }
   }
 }
