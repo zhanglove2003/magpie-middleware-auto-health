@@ -16,21 +16,25 @@ test('package.json declares a Magpie sidebar page', () => {
 })
 
 test('page files exist and are non-empty', () => {
-  for (const f of ['page/index.html', 'page/icon.svg']) {
+  for (const f of ['page/index.html', 'page/icon.svg', 'page/app.js']) {
     assert.ok(fs.statSync(path.join(root, f)).size > 0, f + ' is missing')
   }
 })
 
-test('page loads the magpie bridge and offers both order modes', () => {
+test('page loads the magpie bridge and its own script (no inline script under page CSP)', () => {
   const html = fs.readFileSync(path.join(root, 'page/index.html'), 'utf8')
+  const js = fs.readFileSync(path.join(root, 'page/app.js'), 'utf8')
   assert.match(html, /<script src="_magpie\/bridge\.js"><\/script>/)
-  assert.match(html, /magpie\.options\.set\(/)
-  assert.match(html, /data-mode="weighted"/)
-  assert.match(html, /data-mode="account"/)
+  assert.match(html, /<script src="app\.js"><\/script>/)
+  assert.doesNotMatch(html, /<script>/)
+  assert.match(html, /id="orderSwitch" role="switch"/)
+  assert.match(js, /magpie\.options\.set\(/)
+  assert.match(js, /"account"/)
+  assert.match(js, /"weighted"/)
   for (const key of Object.keys(pkg.magpie.options)) {
-    assert.ok(html.includes(key), 'page does not mention option ' + key)
+    assert.ok(js.includes(key), 'page does not mention option ' + key)
   }
   for (const [key, value] of Object.entries(pkg.magpie.options)) {
-    if (key !== 'orderMode') assert.ok(html.includes(String(value)), 'page is missing default for ' + key)
+    if (key !== 'orderMode') assert.ok(js.includes(String(value)), 'page is missing default for ' + key)
   }
 })
