@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">Magpie · Auto Health</title>
+  <defs>
+    <linearGradient id="night" x2=".7" y2="1">
+      <stop stop-color="#182e50"/>
+      <stop offset="1" stop-color="#091329"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="1" x2=".85" y2="0">
+      <stop stop-color="#4755fc"/>
+      <stop offset=".55" stop-color="#229bff"/>
+      <stop offset="1" stop-color="#50e8ef"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#night)"/>
+  <path fill="url(#wing)" d="M63 395 211 224l79 7C239 297 152 364 63 395Z"/>
+  <path fill="#f5fbff" d="M145 310c53-62 87-104 122-160 36-58 111-52 136 8l55 25-62 12c-18 15-24 43-43 62-51 52-131 64-208 53Z"/>
+  <path fill="#0a1830" d="M251 201c25-35 35-71 77-77 32-5 54 14 66 42l34 15-38 4c-23 11-34 34-39 50-21-27-53-38-100-34Z"/>
+  <circle cx="362" cy="160" r="10" fill="#57ffd2"/>
+  <path fill="url(#wing)" d="M311 223C284 140 186 128 89 68c17 77 76 132 145 149-50-3-89-19-128-45 31 70 104 102 164 85Z"/>
+  <path fill="none" stroke="#0b1931" stroke-width="42" stroke-linejoin="round" d="M151 368h60l27-53 38 98 41-124 28 79h68"/>
+  <path fill="none" stroke="#47f5bf" stroke-width="21" stroke-linecap="round" stroke-linejoin="round" d="M151 368h60l27-53 38 98 41-124 28 79h68"/>
+  <circle cx="413" cy="368" r="23" fill="#47f5bf"/>
+</svg>

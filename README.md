@@ -126,6 +126,17 @@ Recommended low-latency / high-throughput preset (verified against multi-provide
 
 Then select the routing strategy **`auto-health/weight-health`** (or the registered strategy name shown in Magpie's **Plugins** page) on your routing group.
 
+### Sidebar settings page / 侧边栏设置页
+
+Once the plugin is enabled, Magpie adds an **Auto Health** tab in the sidebar's **Plugins** group (after the built-in pages). It is the plugin's visual settings entry:
+
+- **健康层排序模式**：加权随机 `weighted` ↔ 账号顺序 `account`（`orderMode`）一键切换
+- 常用 / 高级参数的数值表单（`exhaustedThreshold`、`circuitThreshold` 等）
+- 「保存并生效」把表单写回 `plugins.json` 的 `options`（与 Plugins › Installed → Options 同一份），保存后下一次路由即生效，无需重启
+- 「填入默认值」把表单填成插件默认值；页面底部显示当前生效的 options JSON
+
+The page is a sandboxed iframe (no network); it reads and writes only this plugin's own `options` via Magpie's plugin-page bridge (`_magpie/bridge.js`).
+
 ---
 
 ## Options / 可配置参数
