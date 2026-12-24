@@ -169,6 +169,15 @@ npm test
 
 The suite imports a fresh module instance per test (simulating Magpie's isolated runtimes) and uses official seat and usage-row shapes.
 
+## Releasing / 发布
+
+```bash
+npm version minor -m "chore(release): v%s"   # or patch / major
+git push origin main --follow-tags
+```
+
+Pushing the `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it verifies the tag against `package.json`, runs the test suite, publishes to npm with provenance via npm Trusted Publishing (no token secret needed) and creates the GitHub Release with generated notes. Pull requests and pushes to `main` are tested by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Node.js 20 and 22. / 推送 `v*` 标签即自动跑测试、发布 npm 并生成 GitHub Release；PR 与 `main` 推送由 CI 在 Node 20/22 上测试。
+
 ## Observing Logs / 查看运行日志
 
 ```bash
