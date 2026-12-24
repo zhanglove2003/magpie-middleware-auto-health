@@ -57,34 +57,34 @@
     <img class="logo" src="icon.svg" alt="">
     <div>
       <h1>Auto Health</h1>
-      <p class="sub">按座位（账号）的健康路由 · <code>middleware-auto-health</code></p>
+      <p class="sub">按账号健康度自动分流 · <code>middleware-auto-health</code></p>
     </div>
     <span class="ver" id="ver"></span>
   </header>
 
-  <p class="lead">这里是 <code>middleware-auto-health</code> 的侧边栏设置入口。改动写进 <code>plugins.json</code> 的 <code>options</code> —— 和 Plugins › Installed → Options 是同一份，保存后下一次路由即生效。</p>
+  <p class="lead">在这里调整插件的常用设置。保存后会写回插件自己的设置，和 Plugins › Installed → Options 里的是同一份，下一次请求即生效。</p>
 
   <section class="card">
-    <h2>健康层排序模式 <code>orderMode</code></h2>
+    <h2>排序方式</h2>
     <div class="switchrow">
       <button type="button" class="switch" id="orderSwitch" role="switch" aria-checked="false" aria-labelledby="orderSwitchLabel">
         <span class="knob"></span>
       </button>
       <div class="swtext">
-        <div id="orderSwitchLabel"><b>账号顺序优先</b><span class="state" id="orderSwitchState">已关闭 · 加权随机 (weighted)</span></div>
-        <p>打开 = 账号顺序（account）：健康层按账号配置顺序，前面的账号健康时独占流量。关闭（默认）= 加权随机（weighted）：按 weight × 速度 × 健康度加权洗牌。</p>
+        <div id="orderSwitchLabel"><b>账号顺序优先</b><span class="state" id="orderSwitchState">已关闭 · 当前：健康度优先（默认）</span></div>
+        <p>打开 = 账号顺序优先：按账号配置顺序使用，前面的账号健康就一直用它，出了问题才换下一个。关闭 = 健康度优先：健康度好的账号更容易被选中。</p>
       </div>
     </div>
     <p class="hint" id="modeHint"></p>
   </section>
 
   <section class="card">
-    <h2>常用参数</h2>
+    <h2>常用设置</h2>
     <div class="grid" id="commonFields"></div>
   </section>
 
   <details class="card">
-    <summary>高级参数</summary>
+    <summary>高级设置</summary>
     <div class="grid" id="advancedFields"></div>
   </details>
 

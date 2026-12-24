@@ -47,8 +47,8 @@
   ]
 
   const MODE_HINTS = {
-    weighted: "默认模式：健康层按 seat.weight × speedFactor × healthFactor 加权随机洗牌，TTFT 与 TPS 也参与排序。",
-    account: "账号顺序：健康层按账号配置顺序输出——前面的账号健康时独占流量，只有它被降级（额度耗尽、熔断、等待试探）才轮到下一个。此模式下 seat.weight、ttftBaseMs、tpsBase 不影响排序。会话亲和对热会话仍然生效，主要作用于新会话与未命中缓存的请求。"
+    weighted: "健康度优先（默认）：健康度好的账号更容易被选中，同时兼顾账号权重和响应速度。",
+    account: "账号顺序优先：只要有健康账号，就按你配置的账号顺序优先使用它；前面的账号出问题（额度用完或连续出错）才会轮到后面的。"
   }
 
   const $ = (id) => document.getElementById(id)
@@ -101,7 +101,7 @@
     mode = m === "account" ? "account" : "weighted"
     const on = mode === "account"
     $("orderSwitch").setAttribute("aria-checked", on ? "true" : "false")
-    $("orderSwitchState").textContent = on ? "已开启 · 账号顺序 (account)" : "已关闭 · 加权随机 (weighted)"
+    $("orderSwitchState").textContent = on ? "已开启 · 当前：账号顺序优先" : "已关闭 · 当前：健康度优先（默认）"
     $("modeHint").textContent = MODE_HINTS[mode]
   }
 
