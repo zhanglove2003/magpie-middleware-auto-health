@@ -5,106 +5,173 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Auto Health</title>
 <script src="_magpie/bridge.js"></script>
-<style>
-  :root { color-scheme: light dark; }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; min-height: 100%; }
-  body { font: 14px/1.55 var(--magpie-font, -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif); color: var(--magpie-fg, #333); background: var(--magpie-bg, transparent); }
-  .wrap { max-width: 900px; margin: 0 auto; padding: 22px 20px 40px; }
-  .head { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
-  .logo { width: 38px; height: 38px; border-radius: 9px; }
-  .head h1 { margin: 0; font-size: 21px; letter-spacing: .2px; }
-  .head .sub { margin: 1px 0 0; font-size: 12.5px; color: var(--magpie-muted, #888); }
-  .head .ver { margin-left: auto; font-size: 12px; color: var(--magpie-muted, #888); }
-  code { font-family: var(--magpie-code, ui-monospace, Consolas, monospace); font-size: 11.5px; color: var(--magpie-muted, #888); }
-  .card { border: 1px solid var(--magpie-line, #d9d9de); background: var(--magpie-pane, var(--magpie-card, #fafafa)); border-radius: 12px; padding: 14px 18px 16px; margin: 14px 0; }
-  .card h2 { margin: 0 0 8px; font-size: 14.5px; }
-  .lead { margin: 0 0 14px; font-size: 12.5px; color: var(--magpie-muted, #888); }
-  .switchrow { display: flex; align-items: flex-start; gap: 12px; }
-  .switch { position: relative; flex: none; width: 46px; height: 26px; margin-top: 1px; padding: 0; border: none; border-radius: 999px; background: var(--magpie-line, #cfcfd6); cursor: pointer; transition: background .15s; }
-  .switch .knob { position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: left .15s; }
-  .switch[aria-checked="true"] { background: var(--magpie-accent, #4f7cff); }
-  .switch[aria-checked="true"] .knob { left: 23px; }
-  .switch:focus-visible { outline: 2px solid var(--magpie-accent, #4f7cff); outline-offset: 2px; }
-  .swtext b { font-size: 13.5px; }
-  .swtext .state { margin-left: 8px; font-size: 12px; color: var(--magpie-muted, #888); }
-  .swtext p { margin: 3px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--magpie-muted, #888); }
-  .hint { margin: 10px 0 0; font-size: 12px; color: var(--magpie-muted, #888); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px 16px; }
-  .field label { display: block; font-size: 12.5px; font-weight: 600; }
-  .field .desc { margin: 2px 0 5px; font-size: 11.5px; line-height: 1.45; color: var(--magpie-muted, #888); min-height: 2.9em; }
-  .field .in { display: flex; align-items: center; gap: 6px; }
-  .field input { width: 100%; min-width: 0; padding: 6px 8px; font: inherit; color: inherit; border: 1px solid var(--magpie-line, #d9d9de); border-radius: 7px; background: var(--magpie-card, #fff); }
-  .field .unit { flex: none; font-size: 11.5px; color: var(--magpie-muted, #888); }
-  details.card > summary { cursor: pointer; font-size: 14.5px; font-weight: 600; list-style: none; }
-  details.card > summary::before { content: "▸ "; color: var(--magpie-muted, #888); }
-  details.card[open] > summary::before { content: "▾ "; }
-  details.card[open] > summary { margin-bottom: 10px; }
-  .bar { position: sticky; bottom: 0; display: flex; align-items: center; gap: 10px; padding: 10px 0 12px; background: var(--magpie-bg, transparent); }
-  .bar button { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--magpie-line, #d9d9de); background: var(--magpie-card, #fff); color: inherit; cursor: pointer; }
-  .bar button.primary { border-color: var(--magpie-accent, #4f7cff); background: var(--magpie-accent, #4f7cff); color: var(--magpie-accent-fg, #fff); font-weight: 600; }
-  .status { font-size: 12.5px; color: var(--magpie-muted, #888); }
-  .status.ok { color: var(--magpie-green, #1a7f37); }
-  .status.err { color: var(--magpie-red, #c62828); }
-  .jsoncard pre { margin: 8px 0 0; padding: 10px 12px; overflow: auto; font: 12px/1.5 var(--magpie-code, ui-monospace, Consolas, monospace); border: 1px solid var(--magpie-line, #d9d9de); border-radius: 8px; background: var(--magpie-card, #fff); }
-  .foot { margin-top: 16px; font-size: 12px; color: var(--magpie-muted, #888); }
-  .foot a { color: var(--magpie-accent, #4f7cff); }
-</style>
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 6h4m4 0h10M3 12h11m4 0h3M3 18h6m4 0h8"/><circle cx="9" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></symbol>
+  <symbol id="chart" viewBox="0 0 24 24"><path d="M4 3v17h17M9 15v-4m5 4V5m5 10V8"/></symbol>
+  <symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></symbol>
+  <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+  <symbol id="quota" viewBox="0 0 24 24"><path d="M20 8H5a2 2 0 0 1 0-4h13v4M3 6v12a2 2 0 0 0 2 2h15zM20 12h-5v4h5"/></symbol>
+  <symbol id="speed" viewBox="0 0 24 24"><path d="M4 19a10 10 0 1 1 16 0H4Zm8-5 5-5"/><circle cx="12" cy="14" r="1.5"/></symbol>
+  <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+  <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 4v3"/></symbol>
+  <symbol id="file" viewBox="0 0 24 24"><path d="M14 2H5v20h14V7l-5-5Zm0 0v6h5M9 13h6m-6 4h4"/></symbol>
+  <symbol id="reset" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7"/></symbol>
+</svg>
 <div class="wrap">
   <header class="head">
-    <img class="logo" src="icon.svg" alt="">
-    <div>
-      <h1>Auto Health</h1>
-      <p class="sub">按账号健康度自动分流 · <code>middleware-auto-health</code></p>
-    </div>
-    <span class="ver" id="ver"></span>
+    <img class="logo" src="icon.svg" alt="" width="42" height="42">
+    <h1>Auto Health</h1><span class="ver" id="ver"></span>
+    <a class="help" href="https://github.com/zhanglove2003/magpie-middleware-auto-health#readme" target="_blank" rel="noreferrer">
+      <svg class="icon" aria-hidden="true"><use href="#book"/></svg>使用说明
+    </a>
   </header>
 
-  <p class="lead">在这里调整插件的常用设置。保存后会写回插件自己的设置，和 Plugins › Installed → Options 里的是同一份，下一次请求即生效。</p>
-
-  <section class="card">
-    <h2>排序方式</h2>
-    <div class="switchrow">
-      <button type="button" class="switch" id="orderSwitch" role="switch" aria-checked="false" aria-labelledby="orderSwitchLabel">
-        <span class="knob"></span>
-      </button>
-      <div class="swtext">
-        <div id="orderSwitchLabel"><b>账号顺序优先</b><span class="state" id="orderSwitchState">已关闭 · 当前：健康度优先（默认）</span></div>
-        <p>打开 = 账号顺序优先：按账号配置顺序使用，前面的账号健康就一直用它，出了问题才换下一个。关闭 = 健康度优先：健康度好的账号更容易被选中。</p>
-      </div>
-    </div>
-    <p class="hint" id="modeHint"></p>
-  </section>
-
-  <section class="card">
-    <h2>常用设置</h2>
-    <div class="grid" id="commonFields"></div>
-  </section>
-
-  <details class="card">
-    <summary>高级设置</summary>
-    <div class="grid" id="advancedFields"></div>
-  </details>
-
-  <div class="bar">
-    <button type="button" class="primary" id="saveBtn">保存并生效</button>
-    <button type="button" id="resetBtn">填入默认值</button>
-    <span class="status" id="status" role="status" aria-live="polite"></span>
+  <div class="tabs" role="tablist" aria-label="Auto Health">
+    <button type="button" id="settingsTab" role="tab" aria-selected="true" aria-controls="settingsPanel">
+      <svg class="icon" aria-hidden="true"><use href="#sliders"/></svg>路由设置
+    </button>
+    <button type="button" id="compareTab" role="tab" aria-selected="false" aria-controls="comparePanel" tabindex="-1">
+      <svg class="icon" aria-hidden="true"><use href="#chart"/></svg>提速对比
+    </button>
   </div>
 
-  <details class="card jsoncard">
-    <summary>当前生效的 options（JSON）</summary>
-    <pre id="json">{}</pre>
-  </details>
+  <main>
+    <section id="settingsPanel" role="tabpanel" aria-labelledby="settingsTab">
+      <section class="routing" id="routing" aria-labelledby="orderSwitchState">
+        <div class="mode-copy">
+          <div class="eyebrow"><svg class="icon" aria-hidden="true"><use href="#pulse"/></svg>排序方式</div>
+          <h2 id="orderSwitchState" aria-live="polite">健康度优先</h2>
+          <p id="modeHint"></p>
+          <button type="button" class="switch" id="orderSwitch" role="switch" aria-checked="false" aria-describedby="modeHint">
+            <span class="track"><span></span></span>账号顺序优先
+          </button>
+        </div>
+        <svg class="routes" viewBox="0 0 370 180" fill="none" aria-hidden="true">
+          <defs>
+            <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#b9d7fa" opacity=".25"/></pattern>
+            <linearGradient id="routeFade"><stop stop-color="white" stop-opacity="0"/><stop offset=".6" stop-color="white"/></linearGradient>
+            <mask id="mesh"><rect width="370" height="180" fill="url(#routeFade)"/></mask>
+          </defs>
+          <rect width="370" height="180" fill="url(#dots)" mask="url(#mesh)"/>
+          <g stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path stroke="#5792b6" stroke-dasharray="2 6" d="M6 90h70"/>
+            <g class="route top">
+              <path d="M120 90c70 0 34-58 102-58h54"/>
+              <circle cx="219" cy="32" r="4" fill="currentColor"/>
+              <rect x="276" y="17" width="62" height="30" rx="8" fill="#152e46"/>
+              <path d="M289 32h17m14 0h4"/>
+            </g>
+            <g class="route middle">
+              <path d="M120 90h156"/><circle cx="246" cy="90" r="4" fill="currentColor"/>
+              <rect x="276" y="75" width="62" height="30" rx="8" fill="#152e46"/>
+              <path d="M289 90h17m14 0h4"/>
+            </g>
+            <g class="route bottom">
+              <path d="M120 90c70 0 34 58 102 58h54"/>
+              <circle cx="182" cy="132" r="4" fill="currentColor"/>
+              <rect x="276" y="133" width="62" height="30" rx="8" fill="#152e46"/>
+              <path d="M289 148h17m14 0h4"/>
+            </g>
+            <circle cx="98" cy="90" r="36" stroke="#60eedd" fill="#14ccbc" opacity=".1"/>
+            <rect x="74" y="66" width="48" height="48" rx="14" fill="#12283f" stroke="#64e6dd"/>
+            <path d="M82 90h8l5-11 6 22 5-11h8" stroke="#66efcb" stroke-width="2.8"/>
+          </g>
+        </svg>
+      </section>
 
-  <p class="foot">
-    <a href="https://github.com/zhanglove2003/magpie-middleware-auto-health#readme" target="_blank" rel="noreferrer">使用说明 / README ↗</a>
-    · 路由分组请选用 <code>auto-health/weight-health</code> 策略
-  </p>
+      <div class="sections">
+        <section class="card" aria-labelledby="quotaTitle">
+          <h2 id="quotaTitle"><svg class="icon" aria-hidden="true"><use href="#quota"/></svg>额度管理</h2>
+          <div id="quotaFields"></div>
+        </section>
+        <section class="card" aria-labelledby="healthTitle">
+          <h2 id="healthTitle"><svg class="icon" aria-hidden="true"><use href="#pulse"/></svg>熔断与恢复</h2>
+          <div id="healthFields"></div>
+        </section>
+      </div>
+      <section class="card speed" aria-labelledby="speedTitle">
+        <h2 id="speedTitle"><svg class="icon" aria-hidden="true"><use href="#speed"/></svg>速度权重</h2>
+        <p id="speedNotice" hidden>账号顺序优先时，以下参数不参与排序。切回健康度优先后生效。</p>
+        <div id="speedFields" class="columns"></div>
+      </section>
+      <div class="card more">
+        <details id="advanced">
+          <summary><svg class="icon" aria-hidden="true"><use href="#sliders"/></svg>高级试探设置</summary>
+          <div class="columns" id="advancedFields"></div>
+        </details>
+        <details>
+          <summary><svg class="icon" aria-hidden="true"><use href="#code"/></svg><span id="jsonLabel">已保存的配置（JSON）</span></summary>
+          <pre id="json">{}</pre>
+        </details>
+      </div>
+      <p class="foot">在 Magpie 路由分组选择 <code>auto-health/weight-health</code> 启用此策略。</p>
+    </section>
+
+    <section id="comparePanel" role="tabpanel" class="compare" aria-labelledby="compareTab" hidden>
+      <div class="card source">
+        <div class="compare-head">
+          <h2 id="compareTitle"><svg class="icon" aria-hidden="true"><use href="#chart"/></svg>提速对比</h2>
+          <span class="private"><svg class="icon" aria-hidden="true"><use href="#lock"/></svg>本地分析，日志不上传</span>
+        </div>
+        <p>按同一请求名和模型，对比启用 Auto Health 前后的响应表现。</p>
+        <div class="compare-controls">
+          <label>策略启用时间（本地）
+            <input type="datetime-local" id="compareSince">
+          </label>
+          <label>对比范围
+            <select id="compareDays">
+              <option value="1">前后各 1 天</option>
+              <option value="7" selected>前后各 7 天</option>
+              <option value="30">前后各 30 天</option>
+            </select>
+          </label>
+        </div>
+        <div id="dropZone" class="upload">
+          <svg class="icon" aria-hidden="true"><use href="#file"/></svg>
+          <div><b id="logName">将 usage.jsonl 拖到这里</b><p id="logHint">选择包含启用前后请求的网关日志</p></div>
+          <input type="file" id="compareFile" accept=".jsonl,.ndjson" hidden>
+          <button type="button" id="comparePick">选择日志</button>
+          <button type="button" id="compareClear" hidden>清除数据</button>
+        </div>
+        <p id="compareStatus" role="status" aria-live="polite"></p>
+      </div>
+      <div id="compareReport" hidden>
+        <div class="report-head">
+          <p id="compareSummary" role="status"></p>
+          <select id="compareScope" aria-label="请求名与模型，括号中为启用前后样本数"></select>
+        </div>
+        <div class="metric-grid" id="compareMetrics" aria-live="polite"></div>
+        <p class="foot">请求长度、缓存命中和上游负载也会影响结果，前后变化无法单独归因于插件。</p>
+      </div>
+      <details class="card compare-note">
+        <summary><svg class="icon" aria-hidden="true"><use href="#book"/></svg>日志位置和计算方法</summary>
+        <p>日志通常位于网关主机的 <code>~/.config/magpie/usage.jsonl</code>。请填写路由分组启用策略的实际时间，连接 Magpie 后可点击「保存并生效」记住时间。重新选择文件可更新数据。</p>
+        <p>仅统计成功且记录了首字时间的非空请求。P90 表示 90% 的请求在该时间内等到首字。生成速度按有效输出量和解码时长计算。每项前后各有至少 20 条有效样本才显示变化百分比。</p>
+      </details>
+      <template id="compareMetric">
+        <article class="card metric">
+          <h3></h3>
+          <strong></strong>
+          <div class="metric-line"><span>启用前</span><b></b></div>
+          <div class="compare-track" aria-hidden="true"><div></div></div>
+          <div class="metric-line"><span>启用后</span><b></b></div>
+          <div class="compare-track" aria-hidden="true"><div></div></div>
+          <p class="sample-count"></p>
+        </article>
+      </template>
+    </section>
+  </main>
+
+  <footer class="bar">
+    <span class="status" id="status" role="status" aria-live="polite"></span>
+    <button type="button" id="resetBtn"><svg class="icon" aria-hidden="true"><use href="#reset"/></svg>填入默认值</button>
+    <button type="button" class="primary" id="saveBtn" disabled>保存并生效</button>
+  </footer>
 </div>
-
+<script src="compare.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

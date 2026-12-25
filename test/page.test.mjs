@@ -16,7 +16,7 @@ test('package.json declares a Magpie sidebar page', () => {
 })
 
 test('page files exist and are non-empty', () => {
-  for (const f of ['page/index.html', 'page/icon.svg', 'page/app.js']) {
+  for (const f of ['page/index.html', 'page/icon.svg', 'page/styles.css', 'page/compare.js', 'page/app.js']) {
     assert.ok(fs.statSync(path.join(root, f)).size > 0, f + ' is missing')
   }
 })
@@ -25,6 +25,7 @@ test('page loads the magpie bridge and its own script (no inline script under pa
   const html = fs.readFileSync(path.join(root, 'page/index.html'), 'utf8')
   const js = fs.readFileSync(path.join(root, 'page/app.js'), 'utf8')
   assert.match(html, /<script src="_magpie\/bridge\.js"><\/script>/)
+  assert.match(html, /<script src="compare\.js"><\/script>\s*<script src="app\.js">/)
   assert.match(html, /<script src="app\.js"><\/script>/)
   assert.doesNotMatch(html, /<script>/)
   assert.match(html, /id="orderSwitch" role="switch"/)
@@ -37,4 +38,18 @@ test('page loads the magpie bridge and its own script (no inline script under pa
   for (const [key, value] of Object.entries(pkg.magpie.options)) {
     if (key !== 'orderMode') assert.ok(js.includes(String(value)), 'page is missing default for ' + key)
   }
+})
+
+test('routing and comparison tabs identify their panels and load local styles', () => {
+  const html = fs.readFileSync(path.join(root, pkg.magpie.page.file), 'utf8')
+  assert.match(html, /<link rel="stylesheet" href="styles\.css">/)
+  for (const name of ['settings', 'compare']) {
+    const tab = html.match(new RegExp('<button[^>]*id="' + name + 'Tab"[^>]*>'))[0]
+    const panel = html.match(new RegExp('<section[^>]*id="' + name + 'Panel"[^>]*>'))[0]
+    assert.ok(tab.includes('role="tab"') && tab.includes('aria-controls="' + name + 'Panel"'))
+    assert.ok(panel.includes('role="tabpanel"') && panel.includes('aria-labelledby="' + name + 'Tab"'))
+    assert.equal(tab.includes('aria-selected="true"'), name === 'settings')
+    assert.equal(panel.includes(' hidden'), name === 'compare')
+  }
+  assert.match(html, /id="saveBtn" disabled/)
 })
