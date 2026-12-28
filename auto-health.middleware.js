@@ -752,6 +752,20 @@ function newPaymentError(rec, reason, now, cfg) {
   }
 }
 
+function settlePendingProbeFailure(rec, ex, pending, cls, now, cfg) {
+  if (cls.kind === 'exhausted') {
+    const nextErr = newPaymentError(rec, cls.reason, now, cfg)
+    nextErr.probeAfter = Math.max(ex.probeAfter || 0, pending.probeAfter || 0, now)
+    ex.probeAfter = Math.max(ex.probeAfter || 0, now)
+    ex.pendingError = nextErr
+    return
+  }
+  finishProbe(pending, false, now)
+  pending.until = now + cfg.probeCooldownMs
+  ex.probeAfter = Math.max(ex.probeAfter || 0, pending.probeAfter || 0)
+  console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
+}
+
 function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   const prev = rec.exhausted
   const cir = rec.circuit
@@ -759,17 +773,16 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   if (matchesProbe(cir, rowTime)) tripCircuit(rec, cir, cls.reason, now, cfg, true)
   if (prev && prev.source === 'quota') {
     const pending = prev.pendingError
-    const pendingMatch = matchesProbe(pending, rowTime)
     // Keep the HTTP verdict if the host later loses its reading. The host's
     // balance probe schedule remains independent of this fallback cooldown.
-    if (exMatch || pendingMatch || !pending || now >= pending.until) {
-      const decidedAt = exMatch || pendingMatch ? now : 0
+    if (matchesProbe(pending, rowTime)) {
+      settlePendingProbeFailure(rec, prev, pending, cls, now, cfg)
+    } else if (exMatch || !pending || now >= pending.until) {
       const nextErr = newPaymentError(rec, cls.reason, now, cfg)
-      nextErr.probeAfter = Math.max(prev.probeAfter || 0, pending?.probeAfter || 0, decidedAt)
-      if (pendingMatch) prev.probeAfter = Math.max(prev.probeAfter || 0, now)
+      nextErr.probeAfter = Math.max(prev.probeAfter || 0, pending?.probeAfter || 0, exMatch ? now : 0)
       prev.pendingError = nextErr
     }
-    // Other in-flight 402s (including inner pendingError probe hits) cannot push the host's balance ladder.
+    // Only a hit on the outer host quota window advances the balance ladder.
     if (exMatch) {
       failBalanceProbe(rec, prev, cls.reason, now, cfg)
     } else if (prev.probePassedAt > 0) {
@@ -800,10 +813,7 @@ function handleTransientFailure(rec, cls, now, cfg, rowTime) {
     }
   }
   if (matchesProbe(pending, rowTime)) {
-    finishProbe(pending, false, now)
-    pending.until = now + cfg.probeCooldownMs
-    ex.probeAfter = Math.max(ex.probeAfter || 0, pending.probeAfter || 0)
-    console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
+    settlePendingProbeFailure(rec, ex, pending, cls, now, cfg)
   }
   recordCircuitFail(rec, cls.reason, now, cfg, cls.immediate, rowTime)
 }
@@ -924,8 +934,15 @@ export function onUsage(row, options) {
   const rowTime = Number.isFinite(rawTime) && rawTime > 0 ? rawTime : now
 
   // Out-of-window rows must not decide a live probe or contaminate its score.
-  for (const probe of [rec.exhausted, rec.circuit]) {
-    if (probe && probe.probeStartedAt && !matchesProbe(probe, rowTime)) return
+  const ex = rec.exhausted
+  const pending = ex?.source === 'quota' ? ex.pendingError : null
+  for (const probe of [ex, rec.circuit]) {
+    if (probe && probe.probeStartedAt && !matchesProbe(probe, rowTime)) {
+      if (cls.kind !== 'ok' && matchesProbe(pending, rowTime)) {
+        settlePendingProbeFailure(rec, ex, pending, cls, now, cfg)
+      }
+      return
+    }
   }
   if (cls.kind === 'ok') {
     if (!acceptSuccess(rec, rowTime, now)) return
