@@ -505,6 +505,7 @@ function finishProbe(probe, timedOut = false, decidedAt = 0) {
     if (hadWindow && decidedAt > 0) probe.probeAfter = Math.max(probe.probeAfter || 0, decidedAt)
     probe.probeFrom = 0
     probe.probeUntil = 0
+    probe.outerProbe = false
   }
 }
 
@@ -594,6 +595,30 @@ function matchesProbe(probe, rowTime) {
   return !!probe && probe.probeUntil > 0 && rowTime >= probe.probeFrom && rowTime <= probe.probeUntil
 }
 
+function carryProbeWindow(target, source, now) {
+  target.probeAfter = Math.max(target.probeAfter || 0, source.probeAfter || 0)
+  const newer =
+    source.probeUntil > 0 &&
+    (source.probeUntil > (target.probeUntil || 0) ||
+      (source.probeUntil === target.probeUntil && source.probeStartedAt > 0 && !target.probeStartedAt))
+  if (!newer) return
+  target.probeFrom = source.probeFrom
+  target.probeUntil = source.probeUntil
+  target.outerProbe = true
+  // Keep a live outer probe active only if the fallback cooldown has already elapsed;
+  // while cooling, retain the matching window passively so repromoteProbe cannot
+  // bypass pendingError.until and out-of-window auth errors can still trip the circuit.
+  if (source.probeStartedAt > 0 && now >= target.until) {
+    target.probeStartedAt = source.probeStartedAt
+    target.promoteCount = source.promoteCount || 0
+    target.lastPromoteAt = source.lastPromoteAt || 0
+  } else {
+    target.probeStartedAt = 0
+    target.promoteCount = 0
+    target.lastPromoteAt = 0
+  }
+}
+
 // A below-threshold poll can be older than the HTTP 402. Only a decrease in
 // usage proves replenishment. Without a baseline, remember the first reading.
 function syncHostQuota(rec, seat, now, cfg) {
@@ -609,7 +634,7 @@ function syncHostQuota(rec, seat, now, cfg) {
     // A temporary host block must not erase an earlier HTTP 402.
     if (prev && prev.pendingError) {
       const pending = prev.pendingError
-      pending.probeAfter = Math.max(pending.probeAfter || 0, prev.probeAfter || 0)
+      carryProbeWindow(pending, prev, now)
       prev = pending
       rec.exhausted = prev
     }
@@ -634,11 +659,27 @@ function syncHostQuota(rec, seat, now, cfg) {
   }
   const soonMs = maxSoonMs(seat.soon)
   const cap = now + cfg.balanceProbeMs
-  rec.exhausted = newHostQuotaRecord(reason, soonMs > now ? Math.min(soonMs, cap) : cap)
+  const next = newHostQuotaRecord(reason, soonMs > now ? Math.min(soonMs, cap) : cap)
   if (prev) {
-    rec.exhausted.probeAfter = prev.probeAfter || 0
-    rec.exhausted.pendingError = prev
+    next.probeAfter = prev.probeAfter || 0
+    if (prev.outerProbe && prev.probeUntil > 0) {
+      next.probeStartedAt = prev.probeStartedAt
+      next.probeFrom = prev.probeFrom
+      next.probeUntil = prev.probeUntil
+      next.promoteCount = prev.promoteCount || 0
+      next.lastPromoteAt = prev.lastPromoteAt || 0
+      next.outerProbe = true
+      // Detach from inner error so it cannot be replayed twice or shadow a later round.
+      prev.probeStartedAt = 0
+      prev.probeFrom = 0
+      prev.probeUntil = 0
+      prev.promoteCount = 0
+      prev.lastPromoteAt = 0
+      prev.outerProbe = false
+    }
+    next.pendingError = prev
   }
+  rec.exhausted = next
   console.log(`auto-health: evicted ${rec.key} (${reason})`)
   return true
 }
@@ -674,12 +715,18 @@ function startProbe(rec, now, cfg) {
     // If all seats are cooling, the chosen fallback is a real probe too.
     if (probe === rec.circuit && !probe.openUntil) continue
     probe.probeStartedAt = now
-    // Routing slack must never overlap a previous window or a decided failure.
-    const floor = probe.probeAfter > 0 ? Math.min(now, probe.probeAfter + 1) : 0
-    probe.probeFrom = Math.max(now - PROBE_START_SLACK_MS, probe.probeUntil + 1, floor)
-    probe.probeUntil = probeUntil
+    if (probe.outerProbe && probe.probeUntil > now) {
+      // Reactivate a carried live outer probe window without pushing probeFrom past now.
+      probe.probeUntil = Math.max(probe.probeUntil, probeUntil)
+    } else {
+      // Routing slack must never overlap a previous window or a decided failure.
+      const floor = probe.probeAfter > 0 ? Math.min(now, probe.probeAfter + 1) : 0
+      probe.probeFrom = Math.max(now - PROBE_START_SLACK_MS, probe.probeUntil + 1, floor)
+      probe.probeUntil = probeUntil
+    }
     probe.promoteCount = 1 // the probe decision itself is the window's first promotion
     probe.lastPromoteAt = now
+    probe.outerProbe = false
     started = true
   }
   if (started) console.log(`auto-health: half-open probe ${rec.key}`)
