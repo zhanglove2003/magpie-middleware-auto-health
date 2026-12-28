@@ -16,10 +16,15 @@
     probeInflightMs: 300000,
     probeRepromoteMs: 15000,
     probeRepromoteMax: 3,
-    orderMode: "weighted"
+    orderMode: "weighted",
+    adaptiveProfile: "balanced",
+    accountRecovery: "immediate",
+    recoverySec: 60
   }
 
   const FIELDS = [
+    { key: "recoverySec", group: "recovery", label: "恢复时间", unit: "秒", min: 1, max: 3600, step: 1,
+      desc: "从恢复到正常分配流量所需的时间。" },
     { key: "exhaustedThreshold", group: "quota", label: "额度耗尽阈值", unit: "%", min: 0.1, max: 100, step: 0.1,
       desc: "已用额度达到阈值后降低账号优先级。" },
     { key: "balanceProbeMin", group: "quota", label: "额度复核间隔", unit: "分钟", min: 0.1, step: 0.1,
@@ -38,7 +43,7 @@
       desc: "生成越快，权重越高。设为 0 关闭。" },
     { key: "probePassGraceMin", group: "advanced", label: "试探通过宽限期", unit: "分钟", min: 0.1, step: 0.1,
       desc: "试探成功后，等待网关更新额度读数。" },
-    { key: "probeInflightMs", group: "advanced", label: "半开试探窗口", unit: "毫秒", min: 1000, step: 1000,
+    { key: "probeInflightMs", group: "advanced", label: "半开试探窗口", unit: "毫秒", min: 1, step: 1,
       desc: "只用在窗口内开始的请求判断恢复情况。" },
     { key: "probeRepromoteMs", group: "advanced", label: "试探置顶间隔", unit: "毫秒", min: 0, step: 1000,
       desc: "试探期间两次置顶之间的最短时间。" },
@@ -48,12 +53,36 @@
 
   const MODE_HINTS = {
     weighted: "综合账号权重、健康状态和响应速度，优先分配给表现更好的账号。",
-    account: "按配置顺序使用健康账号。前一个账号额度耗尽或熔断后，自动切换到下一个。"
+    account: "按配置顺序使用健康账号，额度耗尽或熔断后自动切换到下一个。",
+    adaptive: "根据同组账号近期的首字等待、生成速度和故障情况自动调整权重。"
+  }
+  const PROFILE_HINTS = {
+    fast: "更偏向响应快、生成快的账号，容忍偶发故障。",
+    balanced: "兼顾速度与可靠性，适合日常使用。",
+    stable: "更看重可靠性，减少近期故障账号的流量。"
+  }
+  const ACCOUNT_HINTS = {
+    immediate: "前面的账号恢复后，立即按原顺序分配请求。",
+    stable: "前面的账号在恢复期内没有再出错，才按原顺序分配请求。",
+    sticky: "继续使用本组当前账号，直到它额度耗尽、熔断或退出分组。"
+  }
+
+  // Legacy millisecond overrides take precedence in the middleware. Show their
+  // effective value and keep the override in sync when the user edits minutes.
+  function allowsZeroMs(key) {
+    return key === "probeCooldownMin" || key === "probePassGraceMin"
+  }
+
+  function overrideMinutes(opts, key) {
+    if (!key.endsWith("Min")) return null
+    const ms = Number(opts[key.slice(0, -3) + "Ms"])
+    return Number.isFinite(ms) && (ms > 0 || (allowsZeroMs(key) && ms === 0)) ? ms / 60000 : null
   }
 
   const $ = (id) => document.getElementById(id)
   const tabs = [$("settingsTab"), $("compareTab")]
   function showTab(tab) {
+    const entering = tab === $("compareTab") && $("comparePanel").hidden
     for (const button of tabs) {
       const selected = button === tab
       button.setAttribute("aria-selected", String(selected))
@@ -61,6 +90,7 @@
       $(button.getAttribute("aria-controls")).hidden = !selected
     }
     $("resetBtn").hidden = tab === $("compareTab")
+    if (entering && !file) compare()
   }
   for (const tab of tabs) {
     tab.addEventListener("click", () => showTab(tab))
@@ -87,24 +117,30 @@
   const report = $("compareReport")
   const metrics = $("compareMetrics")
   const comparisonStatus = $("compareStatus")
+  const automatic = window.autoHealthReport
+  const manual = $("manualLog")
   let file = null
   let groups = []
   let revision = 0
+  let pendingReport
+  let selectedGroup = ""
+  let labels = []
 
   function drawMetrics() {
     const group = groups[scope.selectedIndex]
     if (!group) return
     metrics.replaceChildren()
-    const results = SpeedComparison.summarize(group)
+    selectedGroup = scope.value
+    const results = group.metrics
     const wait = results[0]
     let summary
     if (wait.gain === null) {
       summary = "首字等待样本不足，暂不计算变化幅度。"
     } else if (Math.abs(wait.gain) < 0.05) {
-      summary = "启用前后的首字等待中位数基本持平。"
+      summary = "两个时段的首字等待中位数基本持平。"
     } else {
       const delta = Math.abs(wait.before - wait.after).toLocaleString("zh-CN")
-      summary = "启用后，首字等待中位数" + (wait.gain > 0 ? "缩短了 " : "增加了 ") + delta + " ms。"
+      summary = labels[1] + "的首字等待中位数" + (wait.gain > 0 ? "缩短了 " : "增加了 ") + delta + " ms。"
     }
     $("compareSummary").textContent = summary
     for (const m of results) {
@@ -122,10 +158,12 @@
         change.textContent = verb + " " + Math.abs(m.gain).toFixed(1) + "%"
       }
       const max = Math.max(m.before, m.after)
-      const labels = card.querySelectorAll("b")
+      const values = card.querySelectorAll("b")
+      const periods = card.querySelectorAll(".metric-line span")
       const bars = card.querySelectorAll(".compare-track > div")
       for (const [i, value] of [m.before, m.after].entries()) {
-        labels[i].textContent = value === null ? "—" :
+        periods[i].textContent = labels[i]
+        values[i].textContent = value === null ? "—" :
           m.speed ? value.toFixed(1) + " tok/s" : value.toLocaleString("zh-CN") + " ms"
         bars[i].style.width = (value ? value / max * 100 : 0) + "%"
       }
@@ -137,44 +175,67 @@
 
   async function compare() {
     const id = ++revision
-    const previous = scope.value
-    const cut = new Date(since.value).getTime()
+    pendingReport?.abort()
+    const count = Number(days.value)
+    const span = count * 86400000
+    const now = Date.now()
+    const cut = since.value ? new Date(since.value).getTime() : now - span
+    labels = since.value ? ["启用前", "启用后"] : ["前 " + count + " 天", "近 " + count + " 天"]
     groups = []
     scope.replaceChildren()
     metrics.replaceChildren()
     $("compareSummary").textContent = ""
     report.hidden = true
+    const refresh = $("compareRefresh")
+    refresh.hidden = !!file || !automatic
+    refresh.disabled = false
+    $("compareSource").textContent = file ? "本地文件 · " + file.name : automatic ? "网关日志 · 自动读取" : "手动读取本地日志"
+    if (!automatic) manual.open = true
     $("compareClear").hidden = !file
+    $("compareClear").textContent = automatic ? "返回自动读取" : "清除数据"
     $("comparePick").textContent = file ? "重新选择" : "选择日志"
     $("dropZone").classList.toggle("selected", !!file)
     $("logName").textContent = file ? file.name : "将 usage.jsonl 拖到这里"
     const note = text => { comparisonStatus.textContent = text }
-    $("logHint").textContent = file ? "已选择本地文件" : "选择包含启用前后请求的网关日志"
-    if (!Number.isFinite(cut)) return note(file ? "请填写实际启用时间。" : "")
-    if (cut > Date.now()) return note("启用时间不能晚于当前时间。")
-    if (!file) return note("")
-    note("正在读取本地日志…")
+    const period = $("comparePeriod")
+    period.textContent = ""
+    if (!Number.isFinite(cut) || cut <= 0 || cut > now) return note("请填写有效的策略启用时间，或留空比较最近两个时段。")
+    const format = t => new Date(t).toLocaleString("zh-CN", { hour12: false, dateStyle: "short", timeStyle: "short" })
+    period.textContent = labels[0] + "与" + labels[1] + " · " + format(cut - span) + " 至 " + format(cut) + " 至 " + format(Math.min(cut + span, now))
+    if (!file && (!automatic || $("comparePanel").hidden)) return note("")
+    note(file ? "正在读取本地日志…" : "正在读取网关统计…")
+    refresh.disabled = true
     try {
-      const result = await SpeedComparison.readLog(file, cut, Number(days.value) * 86400000,
-        () => id === revision, percent => note("正在读取本地日志… " + percent + "%"))
+      let result
+      if (file) {
+        result = await SpeedComparison.report(file, cut, span,
+          () => id === revision, percent => note("正在读取本地日志… " + percent + "%"))
+      } else {
+        pendingReport = new AbortController()
+        result = await automatic(cut, count, pendingReport.signal)
+      }
       if (!result || id !== revision) return
       const skipped = result.invalid ? " 已跳过 " + result.invalid + " 行无效 JSON。" : ""
       if (!Number.isFinite(result.first)) return note("没有找到含首字时间的有效请求，请检查日志。" + skipped)
-      const format = t => new Date(t).toLocaleString("zh-CN", { hour12: false })
       const range = "日志有效范围 " + format(result.first) + " 至 " + format(result.last) + "。"
       groups = result.groups
       if (!groups.length) return note(range + " 所选时段没有数据，请调整启用时间或范围。" + skipped)
       for (const group of groups) {
         const label = (group.request || "未记录请求名") + " → " + group.model
-        scope.add(new Option(label + "（" + group.before.ttft.length + " / " + group.after.ttft.length + "）", group.key))
+        const key = JSON.stringify([group.request, group.model])
+        scope.add(new Option(label + "（" + group.metrics[0].counts.join(" / ") + "）", key))
       }
-      if (groups.some(g => g.key === previous)) scope.value = previous
-      $("logHint").textContent = range
+      if ([...scope.options].some(option => option.value === selectedGroup)) scope.value = selectedGroup
       note(skipped)
       drawMetrics()
       report.hidden = false
     } catch (err) {
-      if (id === revision) note("读取失败，请重新选择 usage.jsonl。" + (err.message || ""))
+      if (id !== revision) return
+      manual.open = true
+      if (file) note("读取失败，请重新选择 usage.jsonl。" + (err.message || ""))
+      else note(err instanceof TypeError ? "暂时无法连接网关统计服务，请刷新或手动选择日志。" : err.message)
+    } finally {
+      if (id === revision) refresh.disabled = false
     }
   }
 
@@ -201,11 +262,15 @@
     dropZone.classList.remove("dragging")
     chooseFile(e.dataTransfer.files[0])
   })
-  $("compareClear").addEventListener("click", () => { file = null; compare() })
+  $("compareClear").addEventListener("click", () => {
+    file = null
+    manual.open = !automatic
+    compare()
+  })
+  $("compareRefresh").addEventListener("click", compare)
   since.addEventListener("change", compare)
   days.addEventListener("change", compare)
   scope.addEventListener("change", drawMetrics)
-  compare()
 
   const statusEl = $("status")
   const say = (text, cls) => { statusEl.textContent = text; statusEl.className = "status" + (cls ? " " + cls : "") }
@@ -237,9 +302,7 @@
     inp.id = id
     desc.id = id + "-hint"
     inp.setAttribute("aria-describedby", desc.id + " " + id + "-unit")
-    inp.min = String(f.min)
     if (f.max !== undefined) inp.max = String(f.max)
-    inp.step = String(f.step || 1)
     const unit = document.createElement("span")
     unit.id = id + "-unit"
     unit.className = "unit"
@@ -254,23 +317,45 @@
     $(f.group + "Fields").appendChild(mkField(f))
   }
 
+  const modes = [...document.querySelectorAll('input[name="orderMode"]')]
+  const profile = $("adaptiveProfile")
+  const recovery = $("accountRecovery")
+
   function setMode(m) {
-    mode = String(m).trim().toLowerCase() === "account" ? "account" : "weighted"
-    const on = mode === "account"
-    $("orderSwitch").setAttribute("aria-checked", on ? "true" : "false")
-    $("orderSwitchState").textContent = on ? "账号顺序优先" : "健康度优先"
-    $("routing").classList.toggle("account", on)
-    $("speedNotice").hidden = !on
+    const value = String(m).trim().toLowerCase()
+    mode = modes.some(input => input.value === value) ? value : DEFAULTS.orderMode
+    for (const input of modes) input.checked = input.value === mode
+    const account = mode === "account"
+    const adaptive = mode === "adaptive"
+    $("routing").classList.toggle("account", account)
+    $("routing").classList.toggle("adaptive", adaptive)
     $("modeHint").textContent = MODE_HINTS[mode]
+    $("policy").hidden = !account && !adaptive
+    $("accountField").hidden = !account
+    $("adaptiveField").hidden = !adaptive
+    $("accountHint").textContent = ACCOUNT_HINTS[recovery.value]
+    $("profileHint").textContent = PROFILE_HINTS[profile.value]
+    $("recoveryFields").hidden = !adaptive && !(account && recovery.value === "stable")
+    $("f-recoverySec-hint").textContent = account ?
+      "观察期间若再次出错，重新计时。没有其他健康账号时立即启用。" :
+      "账号恢复后，从正常权重的 20% 逐步升至 100%。"
+    $("speedNotice").hidden = mode === "weighted"
+    $("speedNotice").textContent = account ? "按账号顺序路由时，以下参数不参与排序。" :
+      "同组有足够样本时自动使用组内中位数，否则使用下方基准。解码基准设为 0 始终关闭解码调权。"
   }
 
-  $("orderSwitch").addEventListener("click", () => {
-    setMode(mode === "account" ? "weighted" : "account")
-    edited()
-  })
+  for (const input of [...modes, profile, recovery]) {
+    input.addEventListener("change", () => {
+      setMode(modes.find(radio => radio.checked).value)
+      edited()
+    })
+  }
 
   function fillForm(vals) {
     const eff = Object.assign({}, DEFAULTS, vals)
+    if (eff.tpsBase == null || eff.tpsBase === "" || typeof eff.tpsBase === "boolean") {
+      eff.tpsBase = DEFAULTS.tpsBase
+    }
     const date = new Date(eff.comparisonSince)
     const local = Number.isFinite(eff.comparisonSince) && Number.isFinite(date.getTime()) ?
       new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ""
@@ -279,15 +364,23 @@
       compare()
     }
     for (const f of FIELDS) {
-      const v = eff[f.key]
-      $(("f-") + f.key).value = v === undefined || v === null ? "" : String(v)
+      const input = $("f-" + f.key)
+      const legacy = overrideMinutes(eff, f.key)
+      const v = legacy ?? eff[f.key]
+      input.min = legacy === null ? String(f.min) : "0"
+      input.step = legacy === null ? String(f.step) : "any"
+      input.value = v === undefined || v === null ? "" : String(v)
+    }
+    for (const input of [profile, recovery]) {
+      input.value = String(eff[input.id]).trim().toLowerCase()
+      if (!input.value) input.value = DEFAULTS[input.id]
     }
     setMode(eff.orderMode)
     for (const input of document.querySelectorAll("[aria-invalid]")) input.removeAttribute("aria-invalid")
   }
 
   function formState() {
-    return JSON.stringify([mode, since.value, ...FIELDS.map(f => $("f-" + f.key).value)])
+    return JSON.stringify([mode, profile.value, recovery.value, since.value, ...FIELDS.map(f => $("f-" + f.key).value)])
   }
 
   function edited(event) {
@@ -319,13 +412,20 @@
     for (const f of FIELDS) {
       const input = $("f-" + f.key)
       const n = input.valueAsNumber
+      if (f.group === "recovery" && $("recoveryFields").hidden &&
+          !(n >= f.min && n <= f.max)) continue
+      const legacy = overrideMinutes(options, f.key)
       if (!Number.isFinite(n)) invalid(input, "请填写" + f.label)
-      if (n < f.min) invalid(input, f.label + "不能小于 " + f.min)
+      if (n < Number(input.min)) invalid(input, f.label + "不能小于 " + input.min)
+      if (legacy !== null && n === 0 && !allowsZeroMs(f.key)) invalid(input, f.label + "必须大于 0")
       if (f.max !== undefined && n > f.max) invalid(input, f.label + "不能大于 " + f.max)
       if (f.unit === "次" && !Number.isInteger(n)) invalid(input, f.label + "必须是整数")
       next[f.key] = n
+      if (legacy !== null && legacy !== n) next[f.key.slice(0, -3) + "Ms"] = n * 60000
     }
     next.orderMode = mode
+    next.adaptiveProfile = profile.value
+    next.accountRecovery = recovery.value
     if (since.value) {
       const time = new Date(since.value).getTime()
       if (!Number.isFinite(time) || time > Date.now()) invalid(since, "请检查策略启用时间")
@@ -367,6 +467,7 @@
 
   $("ver").textContent = "v" + VERSION
   render({})
+  compare()
   if (!bridge) {
     $("jsonLabel").textContent = "默认配置（JSON）"
     loaded = true
@@ -376,7 +477,18 @@
   say("正在读取设置…")
   try {
     await window.magpie.ready
-    render(await bridge.get())
+    const saved = await bridge.get()
+    // Static Magpie pages have connect-src 'none'. Navigate this frame to
+    // the declared service, using loopback only inside the desktop app.
+    if (!automatic && window.location) {
+      const { protocol, hostname } = window.location
+      const desktop = protocol === "wails:" || hostname === "wails.localhost"
+      const port = Number(saved?.comparisonPort)
+      const localPort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 34783
+      const service = window.magpie.service || (desktop ? "http://127.0.0.1:" + localPort + "/" : "")
+      if (service) return window.location.replace(service)
+    }
+    render(saved)
     loaded = true
     $("saveBtn").disabled = false
     say("保存后，下次路由生效")

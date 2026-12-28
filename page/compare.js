@@ -1,5 +1,4 @@
-// Loaded as a classic script in Magpie's sandbox. Only timings for the selected
-// interval survive each chunk. Never pass the log to the options bridge.
+// The gateway and the offline classic script use the same sampling rules.
 const SpeedComparison = (() => {
   "use strict"
 
@@ -113,5 +112,22 @@ const SpeedComparison = (() => {
     ]
   }
 
-  return { readLog, summarize, minSamples }
+  // Only aggregate values cross the page service boundary. Keep the timing
+  // arrays private even for groups with too few samples to show a percentage.
+  async function report(file, since, span, current, progress) {
+    const data = await readLog(file, since, span, current, progress)
+    if (!data) return null
+    return {
+      first: Number.isFinite(data.first) ? data.first : null,
+      last: Number.isFinite(data.last) ? data.last : null,
+      invalid: data.invalid,
+      groups: data.groups.map(group => ({
+        request: group.request, model: group.model, metrics: summarize(group)
+      }))
+    }
+  }
+
+  return { readLog, summarize, report, minSamples }
 })()
+
+if (typeof module !== "undefined") module.exports = SpeedComparison

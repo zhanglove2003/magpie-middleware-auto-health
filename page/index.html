@@ -40,14 +40,15 @@
 
   <main>
     <section id="settingsPanel" role="tabpanel" aria-labelledby="settingsTab">
-      <section class="routing" id="routing" aria-labelledby="orderSwitchState">
+      <section class="routing" id="routing" aria-labelledby="modeTitle">
         <div class="mode-copy">
-          <div class="eyebrow"><svg class="icon" aria-hidden="true"><use href="#pulse"/></svg>排序方式</div>
-          <h2 id="orderSwitchState" aria-live="polite">健康度优先</h2>
-          <p id="modeHint"></p>
-          <button type="button" class="switch" id="orderSwitch" role="switch" aria-checked="false" aria-describedby="modeHint">
-            <span class="track"><span></span></span>账号顺序优先
-          </button>
+          <h2 class="eyebrow" id="modeTitle"><svg class="icon" aria-hidden="true"><use href="#pulse"/></svg>排序方式</h2>
+          <div class="modes" role="radiogroup" aria-labelledby="modeTitle" aria-describedby="modeHint">
+            <label><input type="radio" name="orderMode" value="weighted" checked><span>健康加权</span></label>
+            <label><input type="radio" name="orderMode" value="account"><span>账号顺序</span></label>
+            <label><input type="radio" name="orderMode" value="adaptive"><span>智能调权</span></label>
+          </div>
+          <p id="modeHint" aria-live="polite"></p>
         </div>
         <svg class="routes" viewBox="0 0 370 180" fill="none" aria-hidden="true">
           <defs>
@@ -82,6 +83,32 @@
         </svg>
       </section>
 
+      <div class="card policy" id="policy" hidden>
+        <div class="field" id="adaptiveField" hidden>
+          <div>
+            <label for="adaptiveProfile">调权偏好</label>
+            <p class="desc" id="profileHint"></p>
+          </div>
+          <select id="adaptiveProfile" aria-describedby="profileHint">
+            <option value="fast">极速</option>
+            <option value="balanced">均衡</option>
+            <option value="stable">稳定</option>
+          </select>
+        </div>
+        <div class="field" id="accountField" hidden>
+          <div>
+            <label for="accountRecovery">账号恢复后</label>
+            <p class="desc" id="accountHint"></p>
+          </div>
+          <select id="accountRecovery" aria-describedby="accountHint">
+            <option value="immediate">立即切回</option>
+            <option value="stable">稳定后切回</option>
+            <option value="sticky">用完再切回</option>
+          </select>
+        </div>
+        <div id="recoveryFields" hidden></div>
+      </div>
+
       <div class="sections">
         <section class="card" aria-labelledby="quotaTitle">
           <h2 id="quotaTitle"><svg class="icon" aria-hidden="true"><use href="#quota"/></svg>额度管理</h2>
@@ -94,7 +121,7 @@
       </div>
       <section class="card speed" aria-labelledby="speedTitle">
         <h2 id="speedTitle"><svg class="icon" aria-hidden="true"><use href="#speed"/></svg>速度权重</h2>
-        <p id="speedNotice" hidden>账号顺序优先时，以下参数不参与排序。切回健康度优先后生效。</p>
+        <p id="speedNotice" hidden></p>
         <div id="speedFields" class="columns"></div>
       </section>
       <div class="card more">
@@ -114,41 +141,49 @@
       <div class="card source">
         <div class="compare-head">
           <h2 id="compareTitle"><svg class="icon" aria-hidden="true"><use href="#chart"/></svg>提速对比</h2>
-          <span class="private"><svg class="icon" aria-hidden="true"><use href="#lock"/></svg>本地分析，日志不上传</span>
+          <span class="private"><svg class="icon" aria-hidden="true"><use href="#lock"/></svg>原始日志不上传</span>
         </div>
-        <p>按同一请求名和模型，对比启用 Auto Health 前后的响应表现。</p>
+        <div class="data-source">
+          <p id="compareSource"></p>
+          <button type="button" id="compareRefresh" hidden>刷新</button>
+        </div>
         <div class="compare-controls">
-          <label>策略启用时间（本地）
+          <label>策略启用时间（本地，选填）
             <input type="datetime-local" id="compareSince">
           </label>
           <label>对比范围
             <select id="compareDays">
-              <option value="1">前后各 1 天</option>
-              <option value="7" selected>前后各 7 天</option>
-              <option value="30">前后各 30 天</option>
+              <option value="1">各 1 天</option>
+              <option value="7" selected>各 7 天</option>
+              <option value="30">各 30 天</option>
             </select>
           </label>
         </div>
-        <div id="dropZone" class="upload">
-          <svg class="icon" aria-hidden="true"><use href="#file"/></svg>
-          <div><b id="logName">将 usage.jsonl 拖到这里</b><p id="logHint">选择包含启用前后请求的网关日志</p></div>
-          <input type="file" id="compareFile" accept=".jsonl,.ndjson" hidden>
-          <button type="button" id="comparePick">选择日志</button>
-          <button type="button" id="compareClear" hidden>清除数据</button>
-        </div>
+        <p id="comparePeriod"></p>
         <p id="compareStatus" role="status" aria-live="polite"></p>
+        <details id="manualLog">
+          <summary>手动选择日志</summary>
+          <div id="dropZone" class="upload">
+            <svg class="icon" aria-hidden="true"><use href="#file"/></svg>
+            <div><b id="logName">将 usage.jsonl 拖到这里</b><p id="logHint">仅在当前页面分析</p></div>
+            <input type="file" id="compareFile" accept=".jsonl,.ndjson" hidden>
+            <button type="button" id="comparePick">选择日志</button>
+            <button type="button" id="compareClear" hidden>清除数据</button>
+          </div>
+        </details>
       </div>
       <div id="compareReport" hidden>
         <div class="report-head">
           <p id="compareSummary" role="status"></p>
-          <select id="compareScope" aria-label="请求名与模型，括号中为启用前后样本数"></select>
+          <select id="compareScope" aria-label="请求名与模型，括号中为前后两个时段的样本数"></select>
         </div>
         <div class="metric-grid" id="compareMetrics" aria-live="polite"></div>
         <p class="foot">请求长度、缓存命中和上游负载也会影响结果，前后变化无法单独归因于插件。</p>
       </div>
       <details class="card compare-note">
         <summary><svg class="icon" aria-hidden="true"><use href="#book"/></svg>日志位置和计算方法</summary>
-        <p>日志通常位于网关主机的 <code>~/.config/magpie/usage.jsonl</code>。请填写路由分组启用策略的实际时间，连接 Magpie 后可点击「保存并生效」记住时间。重新选择文件可更新数据。</p>
+        <p>默认比较最近两个等长时段。填写分组实际启用策略的时间后，按该时间分段。「保存并生效」会记住时间并保存路由设置。</p>
+        <p>网关从配置目录中的 <code>usage.jsonl</code> 读取数据，只返回分组统计。离线预览或查看其他日志时，可手动选择文件。</p>
         <p>仅统计成功且记录了首字时间的非空请求。P90 表示 90% 的请求在该时间内等到首字。生成速度按有效输出量和解码时长计算。每项前后各有至少 20 条有效样本才显示变化百分比。</p>
       </details>
       <template id="compareMetric">

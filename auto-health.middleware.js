@@ -22,6 +22,8 @@
 // 6. Optional account-order routing (`orderMode: 'account'`): the healthy tier follows the
 //    configured seat order, so the first healthy account takes the traffic and later accounts are
 //    only used once it is demoted.
+// 7. Optional adaptive routing: compare measured speeds within the active pool, temper
+//    small samples, and restore the share of a recovered seat gradually.
 
 const DEFAULT_EXHAUSTED_THRESHOLD = 99.5
 const DEFAULT_PROBE_COOLDOWN_MS = 60 * 60 * 1000
@@ -67,7 +69,12 @@ const DEFAULT_PROBE_PASS_GRACE_MS = 5 * 60 * 1000
 // configured seat order so health only decides whether a seat is in the healthy tier at all.
 const ORDER_MODE_WEIGHTED = 'weighted'
 const ORDER_MODE_ACCOUNT = 'account'
-const CIRCUIT_FAIL_DEDUP_MS = 1500
+const ORDER_MODE_ADAPTIVE = 'adaptive'
+const PROFILES = {
+  fast:     { speed: 1.4, fault: 0.75 },
+  balanced: { speed: 0.9, fault: 1 },
+  stable:   { speed: 0.4, fault: 1.5 },
+}
 const PRUNE_INTERVAL_MS = 60 * 1000
 
 const DEFAULT_CFG = {
@@ -84,37 +91,22 @@ const DEFAULT_CFG = {
   balanceProbeMs: DEFAULT_BALANCE_PROBE_MS,
   probePassGraceMs: DEFAULT_PROBE_PASS_GRACE_MS,
   orderMode: ORDER_MODE_WEIGHTED,
+  adaptiveProfile: 'balanced',
+  accountRecovery: 'immediate',
+  recoveryMs: 60000,
 }
-let cachedOptionsRef = null
-let cachedCfg = DEFAULT_CFG
 
 // All persistent state lives in this module instance (the shared strategy + onUsage runtime).
 // seatStates: lowercased official seat key -> record
-// providerSeats: lowercased provider id -> { provider, seats: Map<lowerKey, { key, account, suffixKind, suffix, lastSeenAt }> }
+// Per-provider index of observed seats and usage-only aliases awaiting the first batch.
 const seatStates = new Map()
 const providerSeats = new Map()
+const poolAccounts = new Map()
 let lastPruneAt = 0
 
 function resolveConfig(options) {
   if (!options || typeof options !== 'object') return DEFAULT_CFG
-  if (options === cachedOptionsRef) return cachedCfg
-
-  const next = {
-    exhaustedThreshold: DEFAULT_CFG.exhaustedThreshold,
-    probeCooldownMs: DEFAULT_CFG.probeCooldownMs,
-    halfLifeMs: DEFAULT_CFG.halfLifeMs,
-    ttftBaseMs: DEFAULT_CFG.ttftBaseMs,
-    tpsBase: DEFAULT_CFG.tpsBase,
-    circuitThreshold: DEFAULT_CFG.circuitThreshold,
-    circuitCooldownMs: DEFAULT_CFG.circuitCooldownMs,
-    probeInflightMs: DEFAULT_CFG.probeInflightMs,
-    probeRepromoteMs: DEFAULT_CFG.probeRepromoteMs,
-    probeRepromoteMax: DEFAULT_CFG.probeRepromoteMax,
-    balanceProbeMs: DEFAULT_CFG.balanceProbeMs,
-    probePassGraceMs: DEFAULT_CFG.probePassGraceMs,
-    orderMode: DEFAULT_CFG.orderMode,
-  }
-
+  const next = { ...DEFAULT_CFG }
   const th = Number(options.exhaustedThreshold)
   if (Number.isFinite(th) && th > 0 && th <= 100) next.exhaustedThreshold = th
   const cdMin = Number(options.probeCooldownMin)
@@ -156,12 +148,15 @@ function resolveConfig(options) {
   if (Number.isFinite(gMin) && gMin > 0) next.probePassGraceMs = gMin * 60 * 1000
   const gMs = Number(options.probePassGraceMs)
   if (Number.isFinite(gMs) && gMs >= 0) next.probePassGraceMs = gMs
-  // Only the exact 'account' mode is accepted (case/space tolerant); anything else stays weighted.
-  const om = typeof options.orderMode === 'string' ? options.orderMode.trim().toLowerCase() : ''
-  if (om === ORDER_MODE_ACCOUNT) next.orderMode = ORDER_MODE_ACCOUNT
-
-  cachedOptionsRef = options
-  cachedCfg = next
+  const normalized = v => typeof v === 'string' ? v.trim().toLowerCase() : ''
+  const mode = normalized(options.orderMode)
+  if (mode === ORDER_MODE_ACCOUNT || mode === ORDER_MODE_ADAPTIVE) next.orderMode = mode
+  const profile = normalized(options.adaptiveProfile)
+  if (profile === 'fast' || profile === 'stable') next.adaptiveProfile = profile
+  const recovery = normalized(options.accountRecovery)
+  if (recovery === 'stable' || recovery === 'sticky') next.accountRecovery = recovery
+  const seconds = Number(options.recoverySec)
+  if (Number.isFinite(seconds) && seconds >= 1 && seconds <= 3600) next.recoveryMs = seconds * 1000
   return next
 }
 
@@ -217,22 +212,19 @@ function parseSeatKey(rawKey) {
   const hash = key.indexOf('#')
   let idx = -1
   let suffixKind = 'plain'
-  let suffix = ''
   if (at >= 0 && (hash < 0 || at < hash)) {
     idx = at
     suffixKind = 'at'
-    suffix = key.slice(at + 1)
   } else if (hash >= 0) {
     idx = hash
     suffixKind = 'hash'
-    suffix = key.slice(hash + 1)
   }
   const provider = idx >= 0 ? key.slice(0, idx) : key
   if (!provider) return null
-  return { key, provider, suffixKind, suffix }
+  return { key, provider, suffixKind }
 }
 
-function getSeatState(key, now) {
+function getSeatState(key, now, cfg) {
   const lk = key.toLowerCase()
   let rec = seatStates.get(lk)
   if (!rec) {
@@ -243,6 +235,11 @@ function getSeatState(key, now) {
       ewmaTtft: null,
       ewmaTps: null,
       penalized: false,
+      ttftSamples: 0,
+      tpsSamples: 0,
+      lastUsageAt: 0,
+      recoveredAt: 0,
+      hostUsed: null,
       exhausted: null,
       circuit: null,
       lastSeenAt: now,
@@ -251,68 +248,58 @@ function getSeatState(key, now) {
   } else {
     rec.key = key
     rec.lastSeenAt = now
+    if (cfg.circuitThreshold === 0) rec.circuit = null
   }
   return rec
 }
 
-function clearExhausted(rec, why) {
-  if (!rec.exhausted) return
+function clearExhausted(rec, why, now) {
+  if (!rec.exhausted.probePassedAt) rec.recoveredAt = now
   rec.exhausted = null
   console.log(`auto-health: restored ${rec.key} (${why})`)
 }
 
-// When a provider's usage rows were recorded before its seats were ever seen by the strategy
-// (e.g. the group had a single candidate, so Magpie never called the strategy), state may sit
-// under a canonical suffixed key while the official seat key is plain (own account / single key).
-// Adopt that single unbound record when the plain seat appears.
-function adoptUnboundAlias(plainKey, providerLower, marker) {
-  const info = providerSeats.get(providerLower)
-  const observed = info ? new Set(info.seats.keys()) : new Set()
-  const prefix = providerLower + marker
-  let match = null
-  for (const lk of seatStates.keys()) {
-    if (!lk.startsWith(prefix) || observed.has(lk)) continue
-    if (match !== null) return // ambiguous: more than one unbound alias
-    match = lk
+function providerInfo(lp) {
+  let info = providerSeats.get(lp)
+  if (!info) {
+    info = { seats: new Map(), at: new Set(), hash: new Set() }
+    providerSeats.set(lp, info)
   }
-  if (match === null) return
+  return info
+}
+
+// Only unmatched usage can belong to an own account / single key. Resolve the
+// entire batch first, including exact keys that follow the plain seat.
+function adoptUnboundAlias(plainKey, pending) {
+  if (pending.size !== 1) return
   const plainLower = plainKey.toLowerCase()
   const existing = seatStates.get(plainLower)
-  if (existing && (existing.exhausted || existing.circuit || existing.penalty > 0 || existing.ewmaTtft != null || existing.ewmaTps != null)) {
-    return
-  }
+  if (existing && (existing.exhausted || existing.circuit || existing.penalty > 0 ||
+      existing.ewmaTtft != null || existing.ewmaTps != null)) return
+  const match = pending.values().next().value
+  pending.delete(match)
   const rec = seatStates.get(match)
+  if (!rec) return
   seatStates.delete(match)
-  if (existing) seatStates.delete(plainLower)
   rec.key = plainKey
   seatStates.set(plainLower, rec)
 }
 
-function registerSeats(seats, now) {
-  for (let i = 0; i < seats.length; i++) {
-    const seat = seats[i]
+function registerSeats(seats) {
+  const plain = []
+  for (const seat of seats) {
     const parsed = parseSeatKey(seat && seat.key)
     if (!parsed) continue
-    const lp = parsed.provider.toLowerCase()
-    let info = providerSeats.get(lp)
-    if (!info) {
-      info = { provider: parsed.provider, seats: new Map() }
-      providerSeats.set(lp, info)
-    } else {
-      info.provider = parsed.provider
-    }
-    info.seats.set(parsed.key.toLowerCase(), {
-      key: parsed.key,
-      account: seat.account === true,
-      suffixKind: parsed.suffixKind,
-      suffix: parsed.suffix,
-      lastSeenAt: now,
-    })
+    const info = providerInfo(parsed.provider.toLowerCase())
+    const lk = parsed.key.toLowerCase()
+    info.seats.set(lk, { key: parsed.key, account: seat.account === true })
     if (parsed.suffixKind === 'plain') {
-      adoptUnboundAlias(parsed.key, lp, seat.account === true ? '@' : '#')
+      plain.push({ key: parsed.key, pending: seat.account === true ? info.at : info.hash })
+    } else {
+      info[parsed.suffixKind].delete(lk)
     }
-    getSeatState(parsed.key, now)
   }
+  for (const entry of plain) adoptUnboundAlias(entry.key, entry.pending)
 }
 
 function resolveUsageSeatKey(row) {
@@ -321,48 +308,37 @@ function resolveUsageSeatKey(row) {
   const lp = provider.toLowerCase()
   const account = String(row.providerAccount || '').trim()
   const keyId = String(row.providerKeyId || '').trim()
-  const info = providerSeats.get(lp)
-
-  if (info) {
-    if (keyId) {
-      const direct = info.seats.get(`${lp}#${keyId.toLowerCase()}`)
-      if (direct) return direct.key
-      for (const s of info.seats.values()) {
-        if (s.suffixKind === 'hash' && s.suffix.toLowerCase() === keyId.toLowerCase()) return s.key
-      }
-      const plain = info.seats.get(lp)
-      if (plain && plain.suffixKind === 'plain' && plain.account === false) return plain.key
-      return `${provider}#${keyId}`
+  const info = providerInfo(lp)
+  const plain = info.seats.get(lp)
+  let match
+  if (keyId || account) {
+    const key = provider + (keyId ? '#' + keyId : '@' + account)
+    const lk = key.toLowerCase()
+    match = info.seats.get(lk)
+    if (!match && plain && plain.account === !keyId) match = plain
+    if (!match) {
+      const pending = keyId ? info.hash : info.at
+      pending.add(lk)
+      return key
     }
-    if (account) {
-      const direct = info.seats.get(`${lp}@${account.toLowerCase()}`)
-      if (direct) return direct.key
-      for (const s of info.seats.values()) {
-        if (s.suffixKind === 'at' && s.suffix.toLowerCase() === account.toLowerCase()) return s.key
-      }
-      const plain = info.seats.get(lp)
-      if (plain && plain.suffixKind === 'plain' && plain.account === true) return plain.key
-      return `${provider}@${account}`
-    }
-    const plain = info.seats.get(lp)
-    if (plain) return plain.key
-    if (info.seats.size === 1) return info.seats.values().next().value.key
-    return provider
+  } else {
+    match = plain || (info.seats.size === 1 && info.seats.values().next().value)
+    if (!match) return provider
   }
-
-  if (keyId) return `${provider}#${keyId}`
-  if (account) return `${provider}@${account}`
-  return provider
+  return match.key
 }
 
 // ---------- Health scoring helpers ----------
 
 function decayPenalty(rec, now, cfg) {
   const dt = Math.max(0, now - rec.lastAt)
-  if (dt > STALE_TTL_MS) {
+  if (rec.lastUsageAt && now - rec.lastUsageAt > STALE_TTL_MS) {
     rec.penalty = 0
     rec.ewmaTtft = null
     rec.ewmaTps = null
+    rec.ttftSamples = 0
+    rec.tpsSamples = 0
+    rec.lastUsageAt = 0
     rec.penalized = false
   } else if (dt > 0) {
     const decayed = rec.penalty * Math.pow(0.5, dt / cfg.halfLifeMs)
@@ -373,19 +349,23 @@ function decayPenalty(rec, now, cfg) {
 
 function updateStat(rec, cls, now, cfg) {
   decayPenalty(rec, now, cfg)
+  rec.lastUsageAt = now
   if (cls.kind === 'ok') {
     rec.penalty *= 0.4
     if (rec.penalty < MIN_PENALTY_KEEP) rec.penalty = 0
     if (rec.penalty < PENALTY_ACTIVATE) rec.penalized = false
-    if (cls.ttft != null && cls.ttft > 0) {
+    if (Number.isFinite(cls.ttft) && cls.ttft > 0 && (cfg.orderMode !== ORDER_MODE_ADAPTIVE || cls.measuredTtft)) {
+      rec.ttftSamples++
       rec.ewmaTtft =
         rec.ewmaTtft == null ? cls.ttft : rec.ewmaTtft * (1 - TTFT_ALPHA) + cls.ttft * TTFT_ALPHA
     }
     if (cls.tps != null && cls.tps > 0) {
+      rec.tpsSamples++
       rec.ewmaTps =
         rec.ewmaTps == null ? cls.tps : rec.ewmaTps * (1 - TPS_ALPHA) + cls.tps * TPS_ALPHA
     }
   } else if (cls.kind === 'fail' || cls.kind === 'empty' || cls.kind === 'exhausted') {
+    if (rec.recoveredAt && now - rec.recoveredAt < cfg.recoveryMs) rec.recoveredAt = now
     rec.penalty = Math.min(MAX_PENALTY, rec.penalty + cls.delta)
     if (!rec.penalized && rec.penalty >= PENALTY_ACTIVATE * 1.5) {
       rec.penalized = true
@@ -395,8 +375,7 @@ function updateStat(rec, cls, now, cfg) {
   rec.lastAt = now
 }
 
-function evaluateSeat(rec, now, cfg) {
-  decayPenalty(rec, now, cfg)
+function evaluateSeat(rec, cfg) {
   let penalty = rec.penalty
   const ttft = rec.ewmaTtft
   let speedFactor = 1.0
@@ -422,34 +401,107 @@ function evaluateSeat(rec, now, cfg) {
   return { penalty, speedFactor }
 }
 
-function weightedShuffle(items) {
-  const remain = items.slice()
-  const out = []
-  let total = 0
-  for (let i = 0; i < remain.length; i++) total += remain[i].w
-  while (remain.length) {
-    let r = Math.random() * total
-    let pick = remain.length - 1
-    for (let k = 0; k < remain.length; k++) {
-      r -= remain[k].w
-      if (r <= 0) {
-        pick = k
-        break
-      }
-    }
-    const chosen = remain[pick]
-    out.push(chosen.i)
-    total -= chosen.w
-    const last = remain.pop()
-    if (pick < remain.length) remain[pick] = last
+// Compare against peers in the same active pool. With only one measured seat,
+// fall back to the configured baseline instead of comparing it with itself.
+function poolMedian(active, metric, fallback) {
+  const values = []
+  for (const { rec } of active) {
+    if (rec && rec[metric] > 0) values.push(rec[metric])
   }
-  return out
+  if (values.length < 2) return fallback
+  values.sort((a, b) => a - b)
+  const mid = Math.floor(values.length / 2)
+  return values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2
+}
+
+function recoveryProgress(rec, now, cfg) {
+  if (!rec || !rec.recoveredAt) return 1
+  return Math.min(1, Math.max(0, (now - rec.recoveredAt) / cfg.recoveryMs))
+}
+
+function adaptiveFactor(rec, ttftBase, tpsBase, profile, progress) {
+  // Bound outliers before applying sample confidence, independently per metric.
+  const ratio = (value, samples) =>
+    Math.pow(Math.max(0.25, Math.min(4, value)), Math.min(1, samples / 5))
+  const latency = rec.ttftSamples ? ratio(ttftBase / rec.ewmaTtft, rec.ttftSamples) : 1
+  const throughput = tpsBase && rec.tpsSamples ? ratio(rec.ewmaTps / tpsBase, rec.tpsSamples) : 1
+  const speed = Math.pow(latency, 0.6) * Math.pow(throughput, 0.4)
+  return Math.pow(speed, profile.speed) * (0.2 + 0.8 * progress)
+}
+
+function orderActive(pool, active, now, cfg) {
+  // Only normal traffic selects the incumbent. Probe promotions are temporary.
+  if (cfg.orderMode === ORDER_MODE_ACCOUNT && cfg.accountRecovery === 'sticky') {
+    const incumbent = poolAccounts.get(pool)
+    const idx = incumbent ? active.findIndex(item => item.rec === incumbent.rec) : -1
+    if (idx > 0) active.unshift(active.splice(idx, 1)[0])
+    if (active.length && active[0].rec) poolAccounts.set(pool, { rec: active[0].rec, lastSeenAt: now })
+    else poolAccounts.delete(pool)
+    return
+  }
+  poolAccounts.delete(pool)
+  if (cfg.orderMode === ORDER_MODE_ACCOUNT) {
+    // Within each tier preserve configured order, even if all seats just recovered.
+    if (cfg.accountRecovery === 'stable') {
+      const waiting = item => recoveryProgress(item.rec, now, cfg) < 1
+      active.sort((a, b) => waiting(a) - waiting(b) || a.i - b.i)
+    }
+    return
+  }
+
+  const adaptive = cfg.orderMode === ORDER_MODE_ADAPTIVE
+  const profile = PROFILES[cfg.adaptiveProfile]
+  for (const { rec } of active) if (rec) decayPenalty(rec, now, cfg)
+  const ttft = adaptive && poolMedian(active, 'ewmaTtft', cfg.ttftBaseMs)
+  const tps = adaptive && cfg.tpsBase && poolMedian(active, 'ewmaTps', cfg.tpsBase)
+  let minPenalty = Infinity
+  for (const item of active) {
+    const rec = item.rec
+    if (!rec) item.ev = { penalty: 0, speedFactor: 1 }
+    else if (!adaptive) item.ev = evaluateSeat(rec, cfg)
+    else item.ev = {
+      penalty: rec.penalty,
+      speedFactor: adaptiveFactor(rec, ttft, tps, profile, recoveryProgress(rec, now, cfg)),
+    }
+    minPenalty = Math.min(minPenalty, item.ev.penalty)
+  }
+
+  // Independent exponential clocks give weighted sampling without replacement
+  // in O(n log n), preserving the configured ratios at every rank.
+  for (const item of active) {
+    const base = Math.max(0.01, Number(item.seat.weight) || 1)
+    const penalty = item.ev.penalty - minPenalty
+    const health = penalty >= PENALTY_ACTIVATE ? Math.pow(2.2, -penalty * (adaptive ? profile.fault : 1)) : 1
+    const weight = Math.max(1e-6, base * item.ev.speedFactor * health)
+    item.rank = -Math.log(1 - Math.random()) / weight
+  }
+  active.sort((a, b) => a.rank - b.rank || a.i - b.i)
 }
 
 // ---------- Circuit breaker ----------
 
 function circuitCooldownFor(trips, cfg) {
   return Math.min(MAX_CIRCUIT_COOLDOWN_MS, cfg.circuitCooldownMs * Math.pow(2, trips - 1))
+}
+
+function newProbeState() {
+  return {
+    probeStartedAt: 0,
+    probeFrom: 0,
+    probeUntil: 0,
+    promoteCount: 0,
+    lastPromoteAt: 0,
+  }
+}
+
+// Retain a window for late replies only if it expired without a verdict.
+// A failed probe, or a successful balance probe, consumes the window.
+function finishProbe(probe, timedOut = false) {
+  probe.probeStartedAt = 0
+  if (!timedOut) {
+    probe.probeFrom = 0
+    probe.probeUntil = 0
+  }
 }
 
 function tripCircuit(rec, c, reason, now, cfg, countTrip, cooldownMs) {
@@ -463,8 +515,7 @@ function tripCircuit(rec, c, reason, now, cfg, countTrip, cooldownMs) {
   c.reason = reason
   c.openUntil = now + cooldown
   c.openedAt = now
-  c.probeStartedAt = 0
-  c.probeUntil = 0
+  finishProbe(c, !countTrip)
   console.log(`auto-health: circuit open ${rec.key} (${reason}) for ${Math.round(cooldown / 1000)}s`)
 }
 
@@ -477,33 +528,21 @@ function recordCircuitFail(rec, reason, now, cfg, immediate, rowTime) {
       trips: 0,
       openUntil: 0,
       openedAt: 0,
-      probeStartedAt: 0,
-      probeUntil: 0,
-      lastProbeFrom: 0,
-      lastProbeUntil: 0,
-      promoteCount: 0,
-      lastPromoteAt: 0,
-      emptyProbes: 0,
+      ...newProbeState(),
       lastFailAt: 0,
+      lastFailStart: 0,
       reason: '',
     }
     rec.circuit = c
   }
 
-  // `rowTime` is the request start time. A row that started before the current trip or probe
-  // belongs to an older request: it must neither decide the in-flight probe's outcome nor add a
-  // trip. Duplicate reports of one failure (which may classify differently, e.g. auth-401 then
-  // upstream-500) therefore never extend the backoff of a seat that is already benched.
-  const gate = Math.max(c.openedAt, c.probeStartedAt)
-  if (gate > 0 && rowTime < gate - PROBE_START_SLACK_MS) return
-
-  if (c.probeStartedAt > 0) {
-    // Only a request started inside the probe window may decide the probe; one that started
-    // before it (an older request) or after the window closed is a different request.
-    const verdict = probeRowVerdict(c.probeStartedAt, c.probeUntil, rowTime)
-    if (verdict === 'match') tripCircuit(rec, c, reason, now, cfg, true)
+  // An empty timeout is still undecided. Its first matching failure counts
+  // even if it was delivered after the timeout reopened the circuit.
+  if (matchesProbe(c, rowTime)) {
+    tripCircuit(rec, c, reason, now, cfg, true)
     return
   }
+  if (c.probeStartedAt || rowTime < c.openedAt - PROBE_START_SLACK_MS) return
 
   // Already benched by an open circuit: the seating order is what enforces demotion, so one more
   // report of the same failure must not escalate the cooldown.
@@ -518,6 +557,7 @@ function recordCircuitFail(rec, reason, now, cfg, immediate, rowTime) {
   } else {
     c.fails++
     c.lastFailAt = now
+    c.lastFailStart = Math.max(c.lastFailStart, rowTime)
     c.reason = reason
   }
 }
@@ -527,7 +567,6 @@ function recordCircuitFail(rec, reason, now, cfg, immediate, rowTime) {
 // backoff does not grow: it is re-benched at the base cooldown and promoted again after that.
 function expireCircuitProbe(rec, c, now, cfg) {
   if (!(c.probeStartedAt > 0) || now <= c.probeUntil) return
-  c.emptyProbes++
   console.log(`auto-health: circuit probe timeout ${rec.key}`)
   tripCircuit(rec, c, 'probe-timeout', now, cfg, false, cfg.circuitCooldownMs)
 }
@@ -536,8 +575,7 @@ function expireCircuitProbe(rec, c, now, cfg) {
 
 function expireExhaustedProbe(rec, ex, now, cfg) {
   if (!(ex.probeStartedAt > 0) || now <= ex.probeUntil) return
-  ex.probeStartedAt = 0
-  ex.probeUntil = 0
+  finishProbe(ex, true)
   // A window with no row was never tried: it re-arms at the same level, it does not back off.
   ex.until = now + (ex.source === 'quota' ? balanceCooldownFor(ex.balanceTries || 0, cfg) : cfg.probeCooldownMs)
   ex.reason = 'probe-timeout'
@@ -548,96 +586,60 @@ function balanceCooldownFor(tries, cfg) {
   return Math.min(MAX_BALANCE_PROBE_MS, cfg.balanceProbeMs * Math.pow(2, Math.max(0, tries)))
 }
 
-function probeRowVerdict(probeStartedAt, probeUntil, rowTime) {
-  if (!(probeStartedAt > 0)) return 'none'
-  if (rowTime < probeStartedAt - PROBE_START_SLACK_MS) return 'other'
-  if (rowTime > probeUntil) return 'other'
-  return 'match'
+function matchesProbe(probe, rowTime) {
+  return !!probe && probe.probeUntil > 0 && rowTime >= probe.probeFrom && rowTime <= probe.probeUntil
 }
 
-// Host-reported quota (seat.known/used/resting/soon). Returns true when the host says the seat
-// must be evicted (authoritative; cleared only when the host reports fresh quota or stops resting
-// the seat). `until` is when the seat is next re-checked with one real request: the host's own
-// renewal time when that is nearer, but never later than the balance-probe wait, so a seat that was
-// reset or recharged comes back in minutes instead of days.
+// A below-threshold poll can be older than the HTTP 402. Only a decrease in
+// usage proves replenishment. Without a baseline, remember the first reading.
 function syncHostQuota(rec, seat, now, cfg) {
-  const known = seat.known === true
   const used = Number(seat.used)
+  const known = seat.known === true && Number.isFinite(used)
   const resting = seat.resting === true
-  const soonMs = maxSoonMs(seat.soon)
-  const cap = now + cfg.balanceProbeMs
-  const until = soonMs > now ? Math.min(soonMs, cap) : cap
-
-  if (known && Number.isFinite(used)) {
-    if (resting || used >= cfg.exhaustedThreshold) {
-      const prev = rec.exhausted
-      const reason = resting ? 'resting' : 'quota-exhausted'
-      if (prev && prev.source === 'quota') {
-        // Its balance probe passed: the seat serves while the host's polled reading catches up.
-        if (probePassed(rec, now, cfg)) return false
-        if (prev.probePassedAt > 0) {
-          // The grace is over and the host still says out of quota: bench it again.
-          prev.probePassedAt = 0
-          prev.until = now + balanceCooldownFor(prev.balanceTries || 0, cfg)
-          console.log(`auto-health: evicted ${rec.key} (${reason}, used=${used})`)
-          return true
-        }
-        // The same eviction, whatever the host calls it: keep its probe and backoff state.
-        if (prev.reason !== reason) {
-          prev.reason = reason
-          console.log(`auto-health: evicted ${rec.key} (${reason}, used=${used})`)
-        }
-        return true
-      }
-      rec.exhausted = newHostQuotaRecord(reason, now, until)
-      console.log(`auto-health: evicted ${rec.key} (${reason}, used=${used})`)
-      return true
+  let prev = rec.exhausted
+  rec.hostUsed = known ? used : null
+  if (!resting && !(known && used >= cfg.exhaustedThreshold)) {
+    // A temporary host block must not erase an earlier HTTP 402.
+    if (prev && prev.pendingError) {
+      prev = prev.pendingError
+      rec.exhausted = prev
     }
-    if (rec.exhausted) clearExhausted(rec, 'credits-restored')
+    if (prev && prev.source === 'quota') {
+      clearExhausted(rec, known ? 'credits-restored' : 'host-unrested', now)
+    } else if (prev && known) {
+      if (prev.usedAtFailure == null) prev.usedAtFailure = used
+      else if (used < prev.usedAtFailure) clearExhausted(rec, 'credits-restored', now)
+    }
     return false
   }
 
-  if (resting) {
-    const prev = rec.exhausted
-    if (prev && prev.source === 'quota') {
-      if (probePassed(rec, now, cfg)) return false
-      if (prev.probePassedAt > 0) {
-        prev.probePassedAt = 0
-        prev.until = now + balanceCooldownFor(prev.balanceTries || 0, cfg)
-        console.log(`auto-health: evicted ${rec.key} (resting)`)
-        return true
-      }
-      if (prev.reason !== 'resting') {
-        prev.reason = 'resting'
-        console.log(`auto-health: evicted ${rec.key} (resting)`)
-      }
-      return true
+  const reason = resting ? 'resting' : 'quota-exhausted'
+  if (prev && prev.source === 'quota') {
+    if (probePassed(rec, now, cfg)) return false
+    if (prev.probePassedAt > 0) {
+      prev.probePassedAt = 0
+      prev.until = now + balanceCooldownFor(prev.balanceTries, cfg)
+      console.log(`auto-health: evicted ${rec.key} (${reason})`)
     }
-    rec.exhausted = newHostQuotaRecord('resting', now, until)
-    console.log(`auto-health: evicted ${rec.key} (resting)`)
+    prev.reason = reason
     return true
   }
-
-  // The host neither rests the seat nor has a reading for it: its own reason to keep the seat out
-  // is gone, so a quota-sourced eviction must not hold the seat on a stale backoff.
-  if (rec.exhausted && rec.exhausted.source === 'quota') clearExhausted(rec, 'host-unrested')
-  return false
+  const soonMs = maxSoonMs(seat.soon)
+  const cap = now + cfg.balanceProbeMs
+  rec.exhausted = newHostQuotaRecord(reason, soonMs > now ? Math.min(soonMs, cap) : cap)
+  if (prev) rec.exhausted.pendingError = prev
+  console.log(`auto-health: evicted ${rec.key} (${reason})`)
+  return true
 }
 
-function newHostQuotaRecord(reason, now, until) {
+function newHostQuotaRecord(reason, until) {
   return {
     source: 'quota',
     reason,
-    since: now,
     until,
     balanceTries: 0,
     probePassedAt: 0,
-    probeStartedAt: 0,
-    probeUntil: 0,
-    lastProbeFrom: 0,
-    lastProbeUntil: 0,
-    promoteCount: 0,
-    lastPromoteAt: 0,
+    ...newProbeState(),
   }
 }
 
@@ -657,12 +659,13 @@ function startProbe(rec, now, cfg) {
   const probeUntil = now + cfg.probeInflightMs
   let started = false
   for (const probe of [rec.exhausted, rec.circuit]) {
-    if (!probe) continue
-    if (probe === rec.circuit && !(probe.openUntil > 0 && now >= probe.openUntil)) continue
+    if (!probe || (probe === rec.exhausted && probePassed(rec, now, cfg))) continue
+    // If all seats are cooling, the chosen fallback is a real probe too.
+    if (probe === rec.circuit && !probe.openUntil) continue
     probe.probeStartedAt = now
+    // Routing slack must never overlap a previous, unanswered window.
+    probe.probeFrom = Math.max(now - PROBE_START_SLACK_MS, probe.probeUntil + 1)
     probe.probeUntil = probeUntil
-    probe.lastProbeFrom = now
-    probe.lastProbeUntil = probeUntil
     probe.promoteCount = 1 // the probe decision itself is the window's first promotion
     probe.lastPromoteAt = now
     started = true
@@ -686,136 +689,93 @@ function repromoteProbe(rec, now, cfg) {
   return promoted
 }
 
-function maybeRestoreOnSuccess(rec, rowTime, now, cfg) {
+function acceptSuccess(rec, rowTime, now) {
   const ex = rec.exhausted
-  if (ex) {
-    const probing = ex.probeStartedAt > 0
-    const verdict = probing
-      ? probeRowVerdict(ex.probeStartedAt, ex.probeUntil, rowTime)
-      : probeRowVerdict(ex.lastProbeFrom, ex.lastProbeUntil, rowTime)
-    if (verdict === 'match') {
-      // 'probe 200': the window's own answer. 'late-probe-200': it landed after the window closed,
-      // which is still this seat's answer.
-      const how = probing ? 'probe 200' : 'late-probe-200'
-      if (ex.source === 'quota') {
-        // The host's quota reading is polled, not taken from this reply: remember that the seat just
-        // answered and let it serve through a grace window instead of being evicted again on the
-        // stale reading at the next routing decision.
-        ex.probePassedAt = now
-        ex.probeStartedAt = 0
-        ex.probeUntil = 0
-        ex.until = 0
-      } else {
-        rec.exhausted = null
-      }
-      console.log(`auto-health: restored ${rec.key} (${how})`)
-    } else if (!probing && ex.until > 0 && now >= ex.until && rowTime >= ex.since) {
-      // A success after the cooldown ran out clears an error-sourced record. A host-quota record in
-      // balance grace (its `until` is 0) keeps serving: only the host's own reading may end it.
-      rec.exhausted = null
-      console.log(`auto-health: restored ${rec.key} (recovered 200)`)
-    }
-  }
   const c = rec.circuit
-  if (c) {
-    if (c.probeStartedAt > 0) {
-      if (probeRowVerdict(c.probeStartedAt, c.probeUntil, rowTime) === 'match') {
-        rec.circuit = null
-        console.log(`auto-health: circuit closed ${rec.key} (probe 200)`)
-      }
-    } else if (probeRowVerdict(c.lastProbeFrom, c.lastProbeUntil, rowTime) === 'match') {
-      // A probe that timed out answering 200 late still closes the circuit (its trips reset with
-      // the record), rather than leaving a healthy seat benched until its cooldown runs out.
-      rec.circuit = null
-      console.log(`auto-health: circuit closed ${rec.key} (late-probe-200)`)
-    } else if (now >= c.openUntil && rowTime >= c.openedAt) {
-      rec.circuit = null
-      console.log(`auto-health: circuit closed ${rec.key} (recovered 200)`)
+  const exMatch = matchesProbe(ex, rowTime)
+  const cirMatch = matchesProbe(c, rowTime)
+  // Discard stale successes before they can also change the speed or penalty.
+  const started = Math.min(rowTime, now)
+  if (ex && !exMatch && started < ex.until) return false
+  if (c && !cirMatch && (started < c.openUntil || rowTime < c.lastFailStart)) return false
+  if (exMatch) {
+    const how = ex.probeStartedAt ? 'probe 200' : 'late-probe-200'
+    rec.recoveredAt = now
+    if (ex.source === 'quota') {
+      ex.probePassedAt = now
+      ex.pendingError = null
+      finishProbe(ex)
+      ex.until = 0
+    } else {
+      rec.exhausted = null
     }
+    console.log(`auto-health: restored ${rec.key} (${how})`)
+  } else if (ex && ex.source === 'error') {
+    clearExhausted(rec, 'recovered 200', now)
+  }
+
+  if (!c) return true
+  const how = cirMatch ? (c.probeStartedAt ? 'probe 200' : 'late-probe-200') : 'recovered 200'
+  if (c.openUntil > 0) rec.recoveredAt = now
+  rec.circuit = null
+  console.log(`auto-health: circuit closed ${rec.key} (${how})`)
+  return true
+}
+
+function failBalanceProbe(rec, ex, reason, now, cfg) {
+  finishProbe(ex)
+  ex.balanceTries = Math.min(4, ex.balanceTries + 1)
+  const cooldown = balanceCooldownFor(ex.balanceTries, cfg)
+  ex.until = now + cooldown
+  console.log(`auto-health: balance probe failed ${rec.key} (${reason}, next ${Math.round(cooldown / 60000)}m)`)
+}
+
+function newPaymentError(rec, reason, now, cfg) {
+  return {
+    source: 'error',
+    usedAtFailure: rec.hostUsed,
+    reason,
+    until: Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now)),
+    ...newProbeState(),
   }
 }
 
 function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
-  const until = Math.min(now + cfg.probeCooldownMs, nextCnResetMs(now))
   const prev = rec.exhausted
   const cir = rec.circuit
-  const wasProbing = !!(prev && prev.probeStartedAt > 0)
-  const cirProbing = !!(cir && cir.probeStartedAt > 0)
-  const exVerdict = wasProbing
-    ? probeRowVerdict(prev.probeStartedAt, prev.probeUntil, rowTime)
-    : 'none'
-  const cirVerdict = cirProbing
-    ? probeRowVerdict(cir.probeStartedAt, cir.probeUntil, rowTime)
-    : 'none'
-  // A 402 that belongs to another request must not decide an in-flight probe: not the
-  // exhaustion probe's slot, and not the circuit probe's cooldown.
-  if (wasProbing && exVerdict === 'other') return
-  if (!wasProbing && cirProbing && cirVerdict === 'other') return
+  const exMatch = matchesProbe(prev, rowTime)
+  if (matchesProbe(cir, rowTime)) tripCircuit(rec, cir, cls.reason, now, cfg, true)
   if (prev && prev.source === 'quota') {
-    // The host still says this seat is out of quota.
-    if (wasProbing) {
-      // Only the balance probe's own answer backs the next check off, instead of pinning it to the
-      // host's renewal time.
-      const tries = Math.min(4, (prev.balanceTries || 0) + 1)
-      const cooldown = balanceCooldownFor(tries, cfg)
-      prev.balanceTries = tries
-      prev.until = now + cooldown
-      prev.probeStartedAt = 0
-      prev.probeUntil = 0
-      console.log(
-        `auto-health: balance probe failed ${rec.key} (${cls.reason}, next ${Math.round(cooldown / 60000)}m)`
-      )
+    // Keep the HTTP verdict if the host later loses its reading. The host's
+    // balance probe schedule remains independent of this fallback cooldown.
+    if (exMatch || !prev.pendingError || now >= prev.pendingError.until) {
+      prev.pendingError = newPaymentError(rec, cls.reason, now, cfg)
+    }
+    // Other in-flight 402s cannot push the host's balance ladder.
+    if (exMatch) {
+      failBalanceProbe(rec, prev, cls.reason, now, cfg)
     } else if (prev.probePassedAt > 0) {
-      // It was let back in on a passed balance probe and a real request failed the same way: the
-      // grace is over and the host was right.
       prev.probePassedAt = 0
-      prev.until = now + balanceCooldownFor(prev.balanceTries || 0, cfg)
+      prev.until = now + balanceCooldownFor(prev.balanceTries, cfg)
       console.log(`auto-health: balance grace over ${rec.key} (${cls.reason})`)
     }
-    // Any other 402 comes from a request that is not this record's probe (an older in-flight one, or
-    // a concurrent one session affinity let through) and leaves the wait where it is.
-    if (cirProbing && cirVerdict === 'match') tripCircuit(rec, cir, cls.reason, now, cfg, true)
     return
   }
-  rec.exhausted = {
-    source: 'error',
-    reason: cls.reason,
-    since: prev ? prev.since : now,
-    until,
-    probeStartedAt: 0,
-    probeUntil: 0,
-    lastProbeFrom: 0,
-    lastProbeUntil: 0,
-    promoteCount: 0,
-    lastPromoteAt: 0,
-  }
-  if (!prev || prev.reason !== cls.reason || wasProbing) {
-    console.log(`auto-health: exhausted ${rec.key} (${cls.reason}${wasProbing ? ', probe failed' : ''})`)
-  }
-  if (cirProbing && cirVerdict === 'match') {
-    tripCircuit(rec, cir, cls.reason, now, cfg, true)
-  }
+
+  if (prev && !exMatch && now < prev.until) return
+  rec.exhausted = newPaymentError(rec, cls.reason, now, cfg)
+  console.log(`auto-health: exhausted ${rec.key} (${cls.reason}${exMatch ? ', probe failed' : ''})`)
 }
 
 function handleTransientFailure(rec, cls, now, cfg, rowTime) {
   const ex = rec.exhausted
-  if (ex && ex.probeStartedAt > 0) {
-    const verdict = probeRowVerdict(ex.probeStartedAt, ex.probeUntil, rowTime)
-    if (verdict === 'match') {
-      ex.probeStartedAt = 0
-      ex.probeUntil = 0
-      if (ex.source === 'quota') {
-        const tries = Math.min(4, (ex.balanceTries || 0) + 1)
-        const cooldown = balanceCooldownFor(tries, cfg)
-        ex.balanceTries = tries
-        ex.until = now + cooldown
-        console.log(
-          `auto-health: balance probe failed ${rec.key} (${cls.reason}, next ${Math.round(cooldown / 60000)}m)`
-        )
-      } else {
-        ex.until = now + cfg.probeCooldownMs
-        console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
-      }
+  if (matchesProbe(ex, rowTime)) {
+    if (ex.source === 'quota') {
+      failBalanceProbe(rec, ex, cls.reason, now, cfg)
+    } else {
+      finishProbe(ex)
+      ex.until = now + cfg.probeCooldownMs
+      console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
     }
   }
   recordCircuitFail(rec, cls.reason, now, cfg, cls.immediate, rowTime)
@@ -832,7 +792,8 @@ function classifyUsage(row) {
   const ttft = rawTtft > 0 ? rawTtft : ms > 0 ? ms : null
 
   if (status === 200) {
-    const totalOut = Math.max(0, output) + Math.max(0, reasoning)
+    // Magpie's output includes reasoning. Also accept reasoning-only rows.
+    const totalOut = Math.max(0, output, reasoning)
     if (totalOut <= 0) {
       return { kind: 'empty', delta: 0.8, ttft: null, tps: null, reason: 'empty-200', immediate: false }
     }
@@ -841,7 +802,7 @@ function classifyUsage(row) {
       totalOut >= MIN_TPS_TOKENS && decodeMs >= MIN_TPS_DECODE_MS
         ? Math.min(MAX_SAMPLE_TPS, totalOut / (decodeMs / 1000))
         : null
-    return { kind: 'ok', delta: 0, ttft, tps, reason: 'ok', immediate: false }
+    return { kind: 'ok', delta: 0, ttft, measuredTtft: rawTtft > 0, tps, reason: 'ok', immediate: false }
   }
 
   if (status === 402) {
@@ -887,21 +848,31 @@ function classifyUsage(row) {
   return { kind: 'fail', delta: 1.0, ttft: null, reason: `http-${status}`, immediate: false }
 }
 
-function maybePrune(now, cfg) {
+function maybePrune(now) {
   if (now - lastPruneAt < PRUNE_INTERVAL_MS) return
   lastPruneAt = now
+  // Traffic on other seats must not refresh these timestamps. Keep outstanding
+  // cooldowns even when they are longer than the idle TTL.
   for (const [lk, rec] of seatStates) {
-    if (rec.exhausted || rec.circuit) continue
-    decayPenalty(rec, now, cfg)
-    if (rec.penalty === 0 && rec.ewmaTtft == null && rec.ewmaTps == null && now - rec.lastSeenAt > STALE_TTL_MS) {
-      seatStates.delete(lk)
-    }
+    if (now - rec.lastSeenAt <= STALE_TTL_MS) continue
+    const ex = rec.exhausted
+    const c = rec.circuit
+    if (ex && (ex.until >= now || ex.probeUntil >= now)) continue
+    if (ex && ex.pendingError && ex.pendingError.until >= now) continue
+    if (c && (c.openUntil >= now || c.probeUntil >= now)) continue
+    seatStates.delete(lk)
+  }
+  for (const [pool, entry] of poolAccounts) {
+    if (now - entry.lastSeenAt > STALE_TTL_MS) poolAccounts.delete(pool)
   }
   for (const [lp, info] of providerSeats) {
-    for (const [lk, s] of info.seats) {
-      if (now - s.lastSeenAt > STALE_TTL_MS) info.seats.delete(lk)
+    for (const lk of info.seats.keys()) {
+      if (!seatStates.has(lk)) info.seats.delete(lk)
     }
-    if (info.seats.size === 0) providerSeats.delete(lp)
+    for (const pending of [info.at, info.hash]) {
+      for (const lk of pending) if (!seatStates.has(lk)) pending.delete(lk)
+    }
+    if (!info.seats.size && !info.at.size && !info.hash.size) providerSeats.delete(lp)
   }
 }
 
@@ -917,24 +888,26 @@ export function onUsage(row, options) {
 
   const cfg = resolveConfig(options)
   const now = nowMs()
+  maybePrune(now)
   const seatKey = resolveUsageSeatKey(row)
   if (!seatKey) return
 
-  const rec = getSeatState(seatKey, now)
+  const rec = getSeatState(seatKey, now, cfg)
   const rawTime = Number(row.time)
   const rowTime = Number.isFinite(rawTime) && rawTime > 0 ? rawTime : now
 
-  updateStat(rec, cls, now, cfg)
-
+  // Out-of-window rows must not decide a live probe or contaminate its score.
+  for (const probe of [rec.exhausted, rec.circuit]) {
+    if (probe && probe.probeStartedAt && !matchesProbe(probe, rowTime)) return
+  }
   if (cls.kind === 'ok') {
-    maybeRestoreOnSuccess(rec, rowTime, now, cfg)
+    if (!acceptSuccess(rec, rowTime, now)) return
   } else if (cls.kind === 'exhausted') {
     handleExhaustedFailure(rec, cls, now, cfg, rowTime)
   } else {
     handleTransientFailure(rec, cls, now, cfg, rowTime)
   }
-
-  maybePrune(now, cfg)
+  updateStat(rec, cls, now, cfg)
 }
 
 // ---------- Hook: strategies['weight-health'] (shared strategy runtime) ----------
@@ -944,14 +917,13 @@ export const strategies = {
     if (!Array.isArray(seats) || seats.length === 0) return []
     const cfg = resolveConfig(options)
     const now = nowMs()
-    registerSeats(seats, now)
-    maybePrune(now, cfg)
+    maybePrune(now)
+    registerSeats(seats)
 
     const active = []
     const waiting = [] // a half-open probe is in flight and this call leaves it waiting
     const reprobing = [] // a probe in flight that is put back at the front of this order
     const probeCandidates = [] // cooldown elapsed, ready for the single half-open probe
-    const readyWaiting = [] // also due, but not chosen for the single probe slot
     const blockedCooling = [] // circuit cooling or error-exhausted cooling
     const blockedHost = [] // host-reported quota exhausted / resting
 
@@ -960,50 +932,39 @@ export const strategies = {
       const parsed = parseSeatKey(seat.key)
       if (!parsed) {
         // Never let an unknown seat shape break the permutation contract.
-        active.push({ i, seat, ev: { penalty: 0, speedFactor: 1 } })
+        active.push({ i, seat, rec: null })
         continue
       }
-      const rec = getSeatState(parsed.key, now)
+      const rec = getSeatState(parsed.key, now, cfg)
 
-      if (syncHostQuota(rec, seat, now, cfg)) {
-        // Host quota is authoritative, so the seat stays demoted; but once its balance probe is due
-        // it gets one real request, which is what notices a recharge or a reset early.
-        const ex = rec.exhausted
-        expireExhaustedProbe(rec, ex, now, cfg)
-        if (ex.probeStartedAt > 0) {
-          if (repromoteProbe(rec, now, cfg)) reprobing.push({ i, due: ex.probeUntil })
-          else waiting.push({ i, due: ex.probeUntil })
-          continue
-        }
-        if (now >= ex.until) {
-          probeCandidates.push({ i, due: ex.until })
-          continue
-        }
-        blockedHost.push({ i, due: ex.until })
-        continue
-      }
-
+      const hostBlocked = syncHostQuota(rec, seat, now, cfg)
       if (rec.exhausted) expireExhaustedProbe(rec, rec.exhausted, now, cfg)
       if (rec.circuit) expireCircuitProbe(rec, rec.circuit, now, cfg)
-      if (probePassed(rec, now, cfg)) {
-        // The host's last reading still says out of quota, but this seat answered its balance probe:
-        // let it compete with the healthy seats while the reading catches up.
-        active.push({ i, seat, ev: evaluateSeat(rec, now, cfg) })
-        continue
-      }
-
-      const hasEx = !!rec.exhausted
+      // Balance grace lifts the quota restriction alone. Both gates must be
+      // ready before a probe can be promoted, even when quota is host-reported.
+      const hasEx = !!rec.exhausted && !probePassed(rec, now, cfg)
       // A circuit record only benches a seat once it has actually tripped. Below the threshold
       // (fails counted, openUntil still 0) the seat is healthy and must stay in the active pool
       // instead of being promoted as a probe candidate.
       const hasCir = !!(rec.circuit && rec.circuit.openUntil > 0)
       if (!hasEx && !hasCir) {
-        active.push({ i, seat, ev: evaluateSeat(rec, now, cfg) })
+        active.push({ i, seat, rec })
         continue
       }
 
       const exProbing = hasEx && rec.exhausted.probeStartedAt > 0
       const cirProbing = hasCir && rec.circuit.probeStartedAt > 0
+      // An early fail-open probe keeps its original window on subsequent calls.
+      const due = Math.max(
+        hasEx && !exProbing ? rec.exhausted.until : 0,
+        hasCir && !cirProbing ? rec.circuit.openUntil : 0
+      )
+      if (now < due) {
+        const blocked = hostBlocked ? blockedHost : blockedCooling
+        blocked.push({ i, due })
+        continue
+      }
+
       if (exProbing || cirProbing) {
         const until = Math.max(
           exProbing ? rec.exhausted.probeUntil : 0,
@@ -1017,24 +978,6 @@ export const strategies = {
         continue
       }
 
-      let blockedDue = 0
-      let isBlocked = false
-      if (hasEx && now < rec.exhausted.until) {
-        isBlocked = true
-        blockedDue = Math.max(blockedDue, rec.exhausted.until)
-      }
-      if (hasCir && now < rec.circuit.openUntil) {
-        isBlocked = true
-        blockedDue = Math.max(blockedDue, rec.circuit.openUntil)
-      }
-      if (isBlocked) {
-        blockedCooling.push({ i, due: blockedDue })
-        continue
-      }
-
-      let due = 0
-      if (hasEx) due = Math.max(due, rec.exhausted.until)
-      if (hasCir) due = Math.max(due, rec.circuit.openUntil)
       probeCandidates.push({ i, due })
     }
 
@@ -1063,40 +1006,13 @@ export const strategies = {
       if (rec) startProbe(rec, now, cfg)
     }
 
-    readyWaiting.push(...probeCandidates)
-
-    let minPenalty = Infinity
-    for (const item of active) {
-      if (item.ev.penalty < minPenalty) minPenalty = item.ev.penalty
-    }
-    if (!Number.isFinite(minPenalty)) minPenalty = 0
-
-    const weightedActive = active.map(({ i, seat, ev }) => {
-      const baseWeight = Math.max(0.01, Number(seat && seat.weight) || 1)
-      const relPen = Math.max(0, ev.penalty - minPenalty)
-      const effectivePen = relPen >= PENALTY_ACTIVATE ? relPen : 0
-      const healthFactor = effectivePen > 0 ? Math.pow(2.2, -effectivePen) : 1.0
-      return {
-        i,
-        w: Math.max(1e-6, baseWeight * ev.speedFactor * healthFactor),
-      }
-    })
-
+    orderActive(pool, active, now, cfg)
     const order = []
     if (chosen) order.push(chosen.i)
     for (const w of reprobing) order.push(w.i)
-    if (cfg.orderMode === ORDER_MODE_ACCOUNT) {
-      // Account-order mode: the healthy tier keeps the configured seat order. Health still decides
-      // membership of the tier (demoted seats live in the tiers below), but seat weight, TTFT and
-      // decode TPS never reorder the healthy seats.
-      active.sort((a, b) => a.i - b.i)
-      for (const it of active) order.push(it.i)
-    } else {
-      order.push(...weightedShuffle(weightedActive))
-    }
+    for (const item of active) order.push(item.i)
     for (const w of waiting) order.push(w.i)
-    readyWaiting.sort((a, b) => a.due - b.due || a.i - b.i)
-    for (const w of readyWaiting) order.push(w.i)
+    for (const w of probeCandidates) order.push(w.i)
     for (const b of blockedCooling) order.push(b.i)
     for (const b of blockedHost) order.push(b.i)
     return order

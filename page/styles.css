@@ -75,16 +75,25 @@ button, .help, .head, .tabs, h2, summary, .eyebrow, .private, .bar, .compare-hea
 .routing.account :is(.middle, .bottom) { opacity: .32; }
 .mode-copy { max-width: 60%; }
 .eyebrow { font-size: 12px; color: #88e8d8; font-weight: 600; letter-spacing: .06em; }
-.routing h2 { font-size: 24px; margin: 5px 0 1px; }
 .routing p { color: #c3d6e8; }
-.switch { padding: 5px 0; margin: 12px 0 -3px; gap: 10px; color: #fff; background: transparent; border: none; font-weight: 500; }
-.switch:focus-visible { outline-color: #65e4d5; }
-.track { width: 36px; padding: 3px; background: #647991; border-radius: 99px; }
-.track span { display: block; width: 15px; height: 15px; border-radius: 50%; background: white; }
-.switch[aria-checked="true"] .track { background: #56e1c1; }
-.switch[aria-checked="true"] .track span { background: #0c353c; transform: translateX(15px); }
+.modes {
+  display: inline-flex; max-width: 100%; margin: 12px 0; padding: 4px; gap: 3px;
+  background: #0a1a2d; border: 1px solid #38546f; border-radius: 12px;
+}
+.modes label { position: relative; cursor: pointer; flex: 1 0 auto; }
+.modes input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+.modes span {
+  display: block; border-radius: 8px; text-align: center; padding: 8px clamp(11px, 2vw, 23px);
+  color: #c3d6e8; font-weight: 600;
+}
+.modes label:hover span { background: #1d3852; color: white; }
+.modes input:checked + span { color: #073b3a; background: #76edd0; }
+.modes input:focus-visible + span { outline: 2px solid white; outline-offset: 2px; }
+.routing.adaptive .top { stroke-width: 3.5; }
+.routing.adaptive .bottom { opacity: .55; }
+.policy > .field { border: none; }
+.policy select { width: 140px; flex: none; font-size: 13px; background: var(--bg); }
 @media (prefers-reduced-motion: no-preference) {
-  .track span { transition: transform .16s ease; }
   .route { transition: opacity .2s ease; }
 }
 .sections, .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
@@ -122,7 +131,13 @@ details + details { border-top: 1px solid var(--line); }
 .compare-controls { display: grid; grid-template-columns: minmax(230px, 1.3fr) minmax(145px, 1fr); gap: 16px; margin-top: 18px; }
 .compare-controls label { min-width: 0; font-size: 13px; font-weight: 600; }
 .compare-controls :is(input, select) { display: block; width: 100%; height: 40px; margin-top: 6px; font-weight: 400; }
-.upload { flex-wrap: wrap; padding: 22px 18px; gap: 12px; margin-top: 16px; border: 1px dashed var(--accent); border-radius: 10px; background: var(--soft); }
+.data-source { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+#compareSource { color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
+#compareRefresh { flex: none; padding: 5px 14px; }
+#comparePeriod { margin-top: 12px; }
+#manualLog { margin-top: 12px; border-top: 1px solid var(--line); }
+#manualLog summary { padding: 12px 0 0; font-size: 13px; }
+.upload { flex-wrap: wrap; padding: 18px; gap: 12px; margin-top: 12px; border: 1px dashed var(--accent); border-radius: 10px; background: var(--soft); }
 .upload .icon { width: 26px; height: 26px; }
 .upload > div { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
 .upload.selected { padding: 12px 15px; border: 1px solid var(--line); }
@@ -156,16 +171,18 @@ details + details { border-top: 1px solid var(--line); }
   .status:not(:empty) { width: 100%; }
   .bar button { flex: 1; justify-content: center; }
   .routing { padding: 18px; }
-  .routing h2 { font-size: 21px; }
+  .modes span { padding-inline: 9px; font-size: 13px; }
 }
 @media (max-width: 500px) {
   .head { gap: 8px; }
   h1 { font-size: 19px; }
   .logo { width: 34px; height: 34px; }
   .help { font-size: 12px; }
-  .routes { top: 2px; width: 32%; height: 76px; }
+  .routes { top: 2px; right: 12px; width: 88px; height: 43px; }
   .mode-copy { max-width: none; }
-  .mode-copy h2 { max-width: 70%; margin-bottom: 6px; }
+  .modes { display: flex; }
+  .modes span { padding-inline: 3px; }
+  .policy select { width: 119px; padding-inline: 6px; }
   .tabs { gap: 18px; margin: 10px 0 14px; }
   .compare-controls { grid-template-columns: minmax(0, 1fr); }
   .upload { padding: 16px; }

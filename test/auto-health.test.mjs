@@ -1215,3 +1215,398 @@ test('orderMode is case-insensitive and falls back to weighted for any other val
     assert.ok(bFirst > 150, `orderMode=${JSON.stringify(raw)} must stay weighted, got bFirst=${bFirst}/200`)
   }
 })
+
+// Control wall time independently of the request start time carried in each usage row.
+async function scenario(t, overrides = {}, seats = [seat('p'), seat('backup')]) {
+  let now = Date.UTC(2026, 0, 1)
+  t.mock.method(Date, 'now', () => now)
+  const mod = await fresh()
+  const options = { orderMode: 'account', circuitCooldownMs: 5000, probeCooldownMs: 10000,
+    balanceProbeMs: 3000, probeInflightMs: 4000, ...overrides }
+  return {
+    seats, options,
+    tick(ms) { now += ms },
+    order(pool = 'chat', candidates = seats) {
+      const result = mod.strategies['weight-health'](pool, candidates, options)
+      assertPermutation(result, candidates.length)
+      return result
+    },
+    usage(status, extra) { mod.onUsage(row({ provider: 'p', status, ...extra }), options) },
+  }
+}
+
+for (const account of [true, false]) {
+  test('early usage respects all explicit seats in the first batch: ' + (account ? 'account' : 'key'), async t => {
+    const named = seat(account ? 'p@Other' : 'p#Other', { account })
+    const s = await scenario(t, {}, [seat('p', { account }), named, seat('backup')])
+    s.usage(402, account ? { account: 'other' } : { keyId: 'other' })
+    assert.deepEqual(s.order(), [0, 2, 1])
+    assert.deepEqual(s.order('reversed', [...s.seats].reverse()), [0, 2, 1])
+  })
+}
+
+test('a repeated healthy quota poll cannot erase a 402, but a refill can', async t => {
+  const s = await scenario(t)
+  Object.assign(s.seats[0], { known: true, used: 30 })
+  s.order()
+  s.usage(402)
+  for (const used of [30, 30, 32]) {
+    s.seats[0].used = used
+    assert.deepEqual(s.order(), [1, 0])
+  }
+  s.seats[0].used = 5
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('balance grace cannot override a new auth trip or bypass its cooldown', async t => {
+  const s = await scenario(t)
+  s.seats[0].resting = true
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(3000)
+  assert.deepEqual(s.order(), [0, 1])
+  s.usage(200)
+  s.tick(100)
+  s.usage(401)
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(5000)
+  assert.deepEqual(s.order(), [0, 1])
+  assert.deepEqual(s.order(), [1, 0])
+  s.usage(200)
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+for (const cause of ['circuit', 'quota', 'error']) {
+  test('late 200 cannot reverse a failed ' + cause + ' probe', async t => {
+    const s = await scenario(t)
+    if (cause === 'quota') s.seats[0].resting = true
+    else s.usage(cause === 'error' ? 402 : 401)
+    assert.deepEqual(s.order(), [1, 0])
+    s.tick(10000)
+    assert.deepEqual(s.order(), [0, 1])
+    const started = Date.now()
+    s.tick(100)
+    s.usage(500)
+    assert.deepEqual(s.order(), [1, 0])
+    s.tick(100)
+    s.usage(200, { time: started })
+    assert.deepEqual(s.order(), [1, 0])
+  })
+
+  test('late 200 still restores an empty timed-out ' + cause + ' probe', async t => {
+    const s = await scenario(t)
+    if (cause === 'quota') s.seats[0].resting = true
+    else s.usage(cause === 'error' ? 402 : 401)
+    assert.deepEqual(s.order(), [1, 0])
+    s.tick(10000)
+    assert.deepEqual(s.order(), [0, 1])
+    const started = Date.now()
+    s.tick(4001)
+    assert.deepEqual(s.order(), [1, 0])
+    s.usage(200, { time: started })
+    assert.deepEqual(s.order(), [0, 1])
+  })
+}
+
+test('stable account recovery waits for a quiet interval but never delays failover', async t => {
+  const s = await scenario(t, { accountRecovery: 'stable', recoverySec: 20 })
+  s.usage(401)
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(5000)
+  assert.deepEqual(s.order(), [0, 1]) // real probe still gets a turn
+  s.usage(200)
+  s.tick(19000)
+  assert.deepEqual(s.order(), [1, 0])
+  s.usage(500) // below threshold, restart observation
+  s.tick(19999)
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(1)
+  assert.deepEqual(s.order(), [0, 1])
+  s.seats[0].resting = true
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].resting = false
+  assert.deepEqual(s.order(), [1, 0])
+  s.usage(403, { provider: 'backup' })
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('sticky recovery remembers the healthy fallback per pool and releases it on demotion', async t => {
+  const s = await scenario(t, { accountRecovery: 'sticky' })
+  s.seats[0].resting = true
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].resting = false
+  s.tick(600000)
+  assert.deepEqual(s.order(), [1, 0])
+  assert.deepEqual(s.order('other'), [0, 1])
+  s.seats[1].resting = true
+  assert.deepEqual(s.order(), [0, 1])
+  s.seats[1].resting = false
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('idle circuits and exhausted seats expire independently of traffic elsewhere', async t => {
+  const s = await scenario(t, { probeCooldownMin: 60, probeCooldownMs: 3600000 })
+  s.usage(402)
+  s.usage(401, { provider: 'q' })
+  for (let minute = 1; minute <= 1440; minute++) {
+    s.tick(60000)
+    s.order('busy', [seat('x'), seat('y')])
+    if (minute === 35) assert.deepEqual(s.order(), [1, 0]) // still cooling
+  }
+  const seats = [seat('backup'), seat('p'), seat('q')]
+  assert.deepEqual(s.order('chat', seats), [0, 1, 2]) // no probe promotion
+  assert.deepEqual(s.order('chat', seats), [0, 1, 2])
+})
+
+function seededDraws(t) {
+  let seed
+  t.mock.method(Math, 'random', () => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0
+    return seed / 4294967296
+  })
+  return s => {
+    seed = 12345
+    let first = 0
+    for (let i = 0; i < 1200; i++) if (s.order()[0] === 0) first++
+    return first / 1200
+  }
+}
+
+test('adaptive profiles learn gradually and change the speed versus reliability tradeoff', async t => {
+  const share = seededDraws(t)
+  const s = await scenario(t, { orderMode: ' Adaptive ', adaptiveProfile: 'fast' })
+  const observe = () => {
+    s.usage(200, { ttftMs: 1000, output: 200, ms: 2000 })
+    s.usage(200, { provider: 'backup', ttftMs: 4000, output: 200, ms: 8000 })
+  }
+  assert.ok(Math.abs(share(s) - 0.5) < 0.05)
+  observe()
+  const first = share(s)
+  for (let i = 0; i < 8; i++) observe()
+  const fast = share(s)
+  assert.ok(first > 0.5 && first < fast - 0.1)
+  s.options.adaptiveProfile = 'balanced'
+  const balanced = share(s)
+  s.options.adaptiveProfile = 'stable'
+  const stable = share(s)
+  assert.ok(fast > balanced && balanced > stable && stable > 0.5)
+  s.usage(500)
+  const afterFault = share(s)
+  s.options.adaptiveProfile = 'fast'
+  assert.ok(afterFault < share(s))
+  s.usage(500)
+  assert.equal(share(s), 0)
+})
+
+test('adaptive respects weights, disabled TPS, and stale samples under continuous routing', async t => {
+  const share = seededDraws(t)
+  const s = await scenario(t, { orderMode: 'adaptive', tpsBase: 0 })
+  s.seats[1].weight = 3
+  for (let i = 0; i < 6; i++) {
+    s.usage(200, { ttftMs: 1000, output: 100, ms: 1500 })
+    s.usage(200, { provider: 'backup', ttftMs: 1000, output: 100, ms: 5000 })
+  }
+  const baseline = share(s)
+  assert.ok(Math.abs(baseline - 0.25) < 0.05)
+  s.options.tpsBase = 100
+  assert.ok(share(s) > baseline + 0.1)
+  for (let minute = 1; minute <= 31; minute++) {
+    s.tick(60000)
+    s.order()
+  }
+  assert.equal(share(s), baseline)
+})
+
+test('adaptive ramps a recovered seat back up and keeps unknown shapes in the permutation', async t => {
+  const share = seededDraws(t)
+  const s = await scenario(t, { orderMode: 'adaptive', recoverySec: 60 })
+  s.seats[0].resting = true
+  assert.equal(share(s), 0)
+  s.seats[0].resting = false
+  const initial = share(s)
+  s.tick(30000)
+  const halfway = share(s)
+  s.tick(30000)
+  const full = share(s)
+  assert.ok(initial > 0 && initial < halfway && halfway < full)
+  assert.ok(Math.abs(full - 0.5) < 0.05)
+  s.order('mixed', [null, {}, ...s.seats])
+})
+
+for (const cause of ['circuit', 'quota', 'error']) {
+  test('first late failure consumes an expired ' + cause + ' probe', async t => {
+    const s = await scenario(t)
+    if (cause === 'quota') s.seats[0].resting = true
+    else s.usage(cause === 'error' ? 402 : 401)
+    assert.deepEqual(s.order(), [1, 0])
+    s.tick(10000)
+    assert.deepEqual(s.order(), [0, 1])
+    const started = Date.now()
+    s.tick(4001)
+    assert.deepEqual(s.order(), [1, 0])
+    s.usage(500, { time: started + 100 })
+    s.usage(200, { time: started })
+    assert.deepEqual(s.order(), [1, 0])
+  })
+}
+
+test('host quota cannot promote a probe while auth is cooling', async t => {
+  const s = await scenario(t)
+  s.seats[0].resting = true
+  s.usage(401)
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(3000)
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(2000)
+  assert.deepEqual(s.order(), [0, 1])
+  s.usage(200)
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('a duplicate 402 during cooldown does not postpone the next probe', async t => {
+  const s = await scenario(t)
+  const started = Date.now()
+  s.usage(402)
+  s.tick(9000)
+  s.usage(402, { time: started })
+  s.tick(1000)
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('a 402 before the first quota reading is isolated from stale polls and temporary resting', async t => {
+  const s = await scenario(t)
+  s.usage(402)
+  Object.assign(s.seats[0], { known: true, used: 30 })
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].resting = true
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].resting = false
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 10
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('another success during balance grace never extends the original deadline', async t => {
+  const s = await scenario(t, { probePassGraceMs: 1000 })
+  s.seats[0].resting = true
+  s.order()
+  s.tick(3000)
+  assert.deepEqual(s.order(), [0, 1])
+  s.usage(200)
+  s.tick(900)
+  s.usage(200)
+  assert.deepEqual(s.order(), [0, 1])
+  s.tick(100)
+  assert.deepEqual(s.order(), [1, 0])
+})
+
+test('a 402 received during a host block survives the host lifting it without a refill', async t => {
+  const s = await scenario(t)
+  Object.assign(s.seats[0], { resting: true, known: true, used: 30 })
+  assert.deepEqual(s.order(), [1, 0])
+  s.usage(402)
+  s.seats[0].resting = false
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 15
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('a failed balance probe retains its 402 after the quota reading disappears', async t => {
+  const s = await scenario(t)
+  Object.assign(s.seats[0], { known: true, used: 100 })
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(3000)
+  assert.deepEqual(s.order(), [0, 1])
+  s.usage(402)
+  s.seats[0].known = false
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(10000)
+  assert.deepEqual(s.order(), [0, 1])
+  s.usage(200)
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+for (const status of [401, 402]) {
+  test('a request started during cooldown cannot bypass the next probe after ' + status, async t => {
+    const s = await scenario(t)
+    s.usage(status)
+    assert.deepEqual(s.order(), [1, 0])
+    s.tick(500)
+    const started = Date.now()
+    s.tick(10000)
+    s.usage(200, { time: started })
+    // One promotion, then wait behind the healthy account until the probe answers.
+    assert.deepEqual(s.order(), [0, 1])
+    assert.deepEqual(s.order(), [1, 0])
+    s.usage(200)
+    assert.deepEqual(s.order(), [0, 1])
+  })
+}
+
+test('a delayed older success does not reset a newer failure below threshold', async t => {
+  const s = await scenario(t)
+  const started = Date.now()
+  s.tick(100)
+  s.usage(500)
+  s.usage(200, { time: started })
+  s.usage(500)
+  assert.deepEqual(s.order(), [1, 0])
+})
+
+test('an all-cooling fallback can close a circuit with its own successful reply', async t => {
+  const s = await scenario(t)
+  s.usage(401)
+  s.tick(100)
+  s.usage(401, { provider: 'backup' })
+  assert.deepEqual(s.order(), [0, 1])
+  s.usage(200)
+  assert.deepEqual(s.order('other', [s.seats[0], seat('healthy')]), [0, 1])
+})
+
+test('adaptive throughput counts reasoning already included in output only once', async t => {
+  const share = seededDraws(t)
+  const s = await scenario(t, { orderMode: 'adaptive', adaptiveProfile: 'fast' })
+  const baseline = share(s)
+  const sample = { ttftMs: 500, ms: 1500, output: 100 }
+  for (let i = 0; i < 6; i++) {
+    s.usage(200, { ...sample, reasoning: 80 })
+    s.usage(200, { ...sample, provider: 'backup' })
+  }
+  assert.equal(share(s), baseline)
+})
+
+test('a short cooldown never lets a timed-out probe answer the next window', async t => {
+  const s = await scenario(t, { circuitCooldownMs: 500, probeInflightMs: 500 })
+  s.usage(401)
+  s.tick(500)
+  assert.deepEqual(s.order(), [0, 1])
+  const first = Date.now()
+  s.tick(501)
+  assert.deepEqual(s.order(), [1, 0])
+  s.tick(500)
+  assert.deepEqual(s.order(), [0, 1])
+  s.usage(200, { time: first })
+  assert.deepEqual(s.order(), [1, 0])
+  s.usage(200)
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('disabling circuits takes effect on the next route and leaves quota enforcement active', async t => {
+  const s = await scenario(t)
+  s.usage(401)
+  assert.deepEqual(s.order(), [1, 0])
+  s.options.circuitThreshold = 0
+  assert.deepEqual(s.order(), [0, 1])
+  s.usage(402)
+  assert.deepEqual(s.order(), [1, 0])
+})
+
+test('a stale success cannot boost adaptive speed or reduce a newer penalty', async t => {
+  const share = seededDraws(t)
+  const s = await scenario(t, { orderMode: 'adaptive' })
+  const started = Date.now()
+  s.tick(100)
+  s.usage(500)
+  const reduced = share(s)
+  s.usage(200, { time: started, output: 500, ttftMs: 100, ms: 600 })
+  assert.equal(share(s), reduced)
+})

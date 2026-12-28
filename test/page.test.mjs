@@ -28,7 +28,13 @@ test('page loads the magpie bridge and its own script (no inline script under pa
   assert.match(html, /<script src="compare\.js"><\/script>\s*<script src="app\.js">/)
   assert.match(html, /<script src="app\.js"><\/script>/)
   assert.doesNotMatch(html, /<script>/)
-  assert.match(html, /id="orderSwitch" role="switch"/)
+  assert.match(html, /role="radiogroup" aria-labelledby="modeTitle"/)
+  assert.deepEqual([...html.matchAll(/name="orderMode" value="(\w+)"/g)].map(m => m[1]),
+    ['weighted', 'account', 'adaptive'])
+  for (const key of ['adaptiveProfile', 'accountRecovery']) {
+    assert.ok(html.includes('for="' + key + '"'))
+    assert.ok(html.includes('select id="' + key + '"'))
+  }
   assert.match(js, /magpie\.options\.set\(/)
   assert.match(js, /"account"/)
   assert.match(js, /"weighted"/)

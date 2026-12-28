@@ -28,7 +28,7 @@ Official Magpie seat keys are used:
 - Other account: `providerID@<account>`
 - API key: `providerID` (single key) or `providerID#<keyId>` (multiple keys)
 
-`onUsage` rows are matched to observed seats using official `provider`, `providerAccount` and `providerKeyId` fields (exact match first, then case-insensitive suffix match, then plain own-account / single-key seat, else canonical `provider@account` / `provider#keyId`). Usage that arrives before the strategy first sees the seats is adopted onto the plain seat once it is observed.
+`onUsage` matches `provider`, `providerAccount` and `providerKeyId` to seat keys case-insensitively. The strategy registers the entire candidate list before resolving early usage. An explicit account or key keeps its own history. A plain own-account or single-key seat can adopt one unambiguous unmatched alias of the same kind.
 
 ---
 
@@ -37,8 +37,8 @@ Official Magpie seat keys are used:
 ### 1. Zero-Balance & Exhausted Quota Eviction / 无余额与额度耗尽自动降级
 
 - **Scoped strictly to `weight-health` groups / 精准作用域**：仅对选用 `auto-health/weight-health` 策略的路由分组生效，不干扰其他分组。
-- **Host quota channel（宿主实时额度通道）**：当 `seat.known === true` 且 `seat.used >= exhaustedThreshold`（默认 `99.5%`），或 `seat.resting === true` 时，该座位被置于队尾（host-blocked）。下次复核时间 `until = min(seat.soon, now + balanceProbeMin)`（`balanceProbeMin` 默认 15 分钟），不再钉死到可能几天后的 `seat.soon`：到点放行 **1 次真实请求（balance probe）**；**只有这次试探测到结果的 402/429 才退避**（`balanceProbeMin × 2^tries`：15m → 30m → 60m → 120m 封顶），冷却期内其它请求的 402（在途旧请求、会话亲和放行的并发请求）不改变等待时间；窗口内没有行则不退避、按原档重排。宿主上报额度恢复（`used < exhaustedThreshold` 且不再 `resting`）会立即清除；`resting === false && known === false`（宿主既不再 resting 也没有读数）时，quota 来源的 exhausted 记录也会被清除（error 来源保留）。宿主额度仍是权威来源，但它的读数是**轮询**得来的（`provider.Allowances`，不是这次响应的即时结果）：balance probe 收到窗口内的 `200`（`probe 200` / `late-probe-200`）后，该座位在 `probePassGraceMs`（默认 5 分钟）宽限窗内照常参与排序，不会被过期读数立刻再次驱逐；宽限期内出现同因失败（如 `402`）立即结束宽限重新降级，宽限期满宿主仍报额度用尽则重新降级。
-- **Error channel（报错识别通道）**：通过 `onUsage` 捕获 `HTTP 402` 立即标记耗尽（官方 `rejected` 网关拒绝行会被忽略）。冷却期默认为 `probeCooldownMin`（默认 `60` 分钟），上限为次日 `00:05 (UTC+8)`。冷却到期后仅放行 **1 次半开试探**，试探窗口默认 `probeInflightMs`（5 分钟）：只要用量行的**请求开始时间**落在 `[probeStartedAt - 2s, 窗口结束]`，它就是这次试探的结果，无论它多久之后才落地；窗口内一行都没有则算「未试探」，按 `probeCooldownMin` 重排而不升级退避；试探失败则重新进入冷却，若此时熔断器也在试探则直接重开熔断。试探超时后迟到的 `200` 行（开始时间仍在窗口内）依旧会恢复座位（`late-probe-200`）。
+- **宿主额度**。当 `seat.resting` 为真，或宿主有读数且 `seat.used` 达到 `exhaustedThreshold`（默认 99.5%）时，账号排到队尾。首次复核取宿主预计恢复时间（`soon` 中最晚的有效时间）和 `balanceProbeMin`（默认 15 分钟）中较早者。复核失败后间隔翻倍，最长 120 分钟。没有收到有效结果时沿用原档位。复核成功后给宿主 `probePassGraceMin`（默认 5 分钟）更新读数。宽限期内新的 402 会结束宽限，独立的熔断仍生效。
+- **HTTP 402**。账号立即降级，在 `probeCooldownMin`（默认 60 分钟）或次日 00:05（UTC+8）中较早的时刻再次试探。宿主解除暂停或丢失读数时会解除宿主限制，同时保留已记录的 402。只有已用比例低于阈值且比故障时的读数下降，才提前判定额度恢复。缺少基准时先记录首个读数。
 
 ### 2. Stall-Aware Health Scoring / 断流与故障分级评分
 
@@ -54,28 +54,37 @@ Official Magpie seat keys are used:
 | `429` | Rate limit / 限流降权 | `+1.8` |
 | `5xx` or `0` / non-finite | Upstream failure / 服务异常或断连 | `+2.0` |
 | `401 / 403` | Auth invalid / 凭证或令牌失效 | `+2.5`（立即熔断） |
-| `402` | Payment required / 无余额 | `+3.0`（立即耗尽并熔断） |
+| `402` | Payment required / 无余额 | `+3.0`（立即降级，独立于熔断阈值） |
 
 - **Exponential decay & fast recovery / 指数衰减 + 快速回血**：惩罚分按半衰期（默认 `3` 分钟）随时间指数衰减；该座位自身的正常 `200` 响应将惩罚分 `× 0.4`，且只影响该座位。
 
 ### 3. Temporary Fault Circuit Breaker / 连续故障临时熔断与自恢复
 
-- **Per-seat breaker / 每座位独立熔断**：同一座位连续触发 `circuitThreshold`（默认 `2`）次断流、`5xx`、假成功空包、限流或鉴权错误时，该座位进入冷却并排到健康座位之后；`401/403/402` 立即触发。同因由在 `1.5s` 内的重复上报会去重，不会重复累加退避次数。
-- **Half-open probe / 冷却后半开试探**：冷却时间 `circuitCooldownMin × 2^(trips-1)`（默认 `3m → 6m → 12m`，上限 `15m`）。到期后仅提升该座位为 **1 次试探请求**，窗口默认 `probeInflightMs`（5 分钟）。窗口内只要出现请求开始时间落在 `[probeStartedAt - 2s, 窗口结束]` 的用量行，就由它决定结果：`200` 闭合熔断，失败则重开并按 `trips` 指数退避；窗口内一行都没有（会话亲和把请求留在了会话缓存座位，见 Limitations）则按基础冷却 `circuitCooldownMin` 重排，**不累加 `trips`**。试探超时后迟到的 `200`（开始时间仍在窗口内）同样会闭合熔断（`late-probe-200`）。试探进行中该座位会被**限流置顶**：每隔 `probeRepromoteMs`（默认 15s）最多再放行一次、单窗口最多 `probeRepromoteMax`（默认 3）次，使其在会话亲和之下仍有机会命中，又不会让并发请求一起砸进未恢复座位。
+- **连续失败**。默认同一账号连续 2 次断流、上游故障、空响应或限流后熔断。401 和 403 立即熔断。设置 `circuitThreshold: 0` 可关闭熔断。冷却期间的重复上报不会延长熔断时间。
+- **半开试探**。额度和熔断都允许时才把账号提到队首。熔断试探失败后冷却时间翻倍（默认 3、6、12 分钟，最长 15 分钟）。试探窗口默认 5 分钟，按请求开始时间匹配，允许提前 2 秒以覆盖网关路由耗时。窗口内首个有效结果决定本次试探，失败后更早发出的迟到成功无法撤销这次失败。空窗口按基础冷却时间重试，下一轮开始前仍接受原窗口的迟到结果。
+- **会话亲和**。网关可能把请求交给已缓存的账号。为增加试探命中机会，同一窗口每隔 `probeRepromoteMs`（默认 15 秒）可再次置顶，含首次共 `probeRepromoteMax` 次（默认 3 次）。每次返回的始终是完整候选顺序。
 - **Fail-open when everything is cooling / 全员冷却兜底**：若没有健康或等待中的座位，自动提升最早到期的冷却座位兜底，避免全组锁死；被宿主额度阻塞的座位仍排在最后。
 
 ### 4. EWMA TTFT & Decode TPS Weighting / 首字延迟与解码吞吐加权
 
 - Tracks per-seat TTFT with EWMA (`α = 0.25`) and applies a speed multiplier `clamp((ttftBaseMs / ttft)^0.75, 0.25, 1.5)`, baseline `4000ms`; responses with `ttft > 3 × ttftBaseMs` also receive a latency-guard penalty.
-- Tracks per-seat **decode TPS** (`(output + reasoning) / ((ms - ttftMs) / 1000)`, filtered to `totalOut >= 50` and `decodeMs >= 300ms` with valid `ttftMs`, each sample capped at `2000 tok/s`) via EWMA (`α = 0.25`), multiplying `speedFactor` by `clamp((ewmaTps / tpsBase)^0.6, 0.35, 1.5)` (final `speedFactor` clamped to `[0.2, 2.0]`). Consistently slow decoders below `0.4 × tpsBase` also receive a soft throughput-guard penalty (up to `+1.2`). Set `tpsBase: 0` to disable throughput weighting.
+- Tracks **decode TPS** using `output / ((ms - ttftMs) / 1000)`. Magpie already includes reasoning tokens in `output`. A reasoning-only record can also supply its count in `reasoning`. Samples need a measured TTFT, at least 50 tokens and 300 ms of decoding. Each is capped at 2000 tok/s. In `weighted` mode the EWMA (`α = 0.25`) scales speed by `clamp((ewmaTps / tpsBase)^0.6, 0.35, 1.5)`, with a final speed range of 0.2–2.0 and an extra penalty below `0.4 × tpsBase`. Set `tpsBase: 0` to disable TPS weighting in both weighted and adaptive modes.
   - **Tip for slower heavy/reasoning model pools** (e.g. typical decode rate `25–40 tok/s`): lower `tpsBase` to match the pool's normal throughput (or set `tpsBase: 0` to disable) to avoid brief cold-start traffic skew between unsampled seats and already-sampled ones. / 对于正常解码速率较低的重模型或满血推理模型池（如平均 `25–40 tok/s`），建议将 `tpsBase` 调低至该模型的典型吞吐（或设为 `0` 关闭），避免冷启动阶段新节点相对已采样节点出现短暂流量倾斜。
 - Weighted random ordering respects configured seat `weight`; penalty is normalized relative to the healthiest active seat so weight ratios remain intact instead of collapsing to uniform random.
 
 ### 5. Account-Order Routing (opt-in) / 账号顺序优先（可选）
 
-- With `orderMode: 'account'`, the healthy tier is returned in **configured account order** (ascending seat index) instead of a weighted shuffle: the first healthy account takes the traffic and the next one is only used once the earlier one is demoted (`exhausted`, circuit-open, or waiting for a probe). / 开启 `orderMode: 'account'` 后，健康层按账号配置顺序输出：前面的账号健康时独占流量，只有它被降级（额度耗尽、熔断、等待试探）后才会轮到下一个账号。
-- Health still governs *membership* of the healthy tier — demotion, probes and recovery behave exactly as in `weighted` mode. Inside the healthy tier `seat.weight`, `ttftBaseMs` and `tpsBase` no longer affect the order; failover is driven strictly by quota exhaustion and `circuitThreshold`. / 健康度只决定座位是否属于健康层，进入健康层后 `weight`、`ttftBaseMs`、`tpsBase` 不再影响排序，切换完全由额度耗尽与 `circuitThreshold` 决定。
-- `orderMode: 'weighted'` is the default and keeps the current weighted-random behaviour; any other / empty value falls back to it. / 默认 `weighted`，其它值一律回退为 `weighted`。
+- `orderMode: "account"` uses the configured seat order among healthy accounts. Only recovery policy changes when an earlier account takes over again. 账号顺序模式按配置顺序使用健康账号。账号权重、首字延迟和解码速度均不参与排序。
+- `accountRecovery` 决定前面的账号恢复后何时切回。`immediate`（立即切回，默认）直接恢复原顺序。`stable`（稳定后切回）先让其他健康账号继续服务，观察期内再次出错会重新计时，只有恢复中的账号可用时立即使用。`sticky`（用完再切回）按分组记住当前健康账号，直至其降级或离开候选列表。临时置顶的试探不会抢占当前账号。
+- `weighted` remains the default for missing or unknown modes. 模式名称忽略大小写和首尾空格，旧配置沿用健康加权或账号顺序。
+
+### 6. Adaptive routing (opt-in) / 智能调权（可选）
+
+Set `orderMode` to `adaptive` to compare recent TTFT and decode speed against the healthy candidates in each pool. `adaptiveProfile` selects how strongly speed and failures affect the configured weights.
+
+- 每个指标分别取当前健康候选中有测量值的账号中位数。只有一个账号有数据时使用设置中的基准。无样本的指标保持中性，前 5 个有效样本逐步增加影响。智能调权仅采纳实测首字时间。
+- `fast`（极速）更偏向首字快、生成快的账号。`balanced`（均衡，默认）兼顾速度和故障记录。`stable`（稳定）更重视近期故障。三种偏好遵循相同的额度和熔断规则。
+- 账号恢复后，权重从正常值的 20% 线性回升到 100%，默认用时 60 秒。恢复期间再次出错会重新计时。该比例作用于抽取权重，实际请求占比还取决于其他候选和会话亲和。
 
 ---
 
@@ -135,7 +144,7 @@ Once the plugin is enabled, Magpie adds an **Auto Health** tab in the sidebar's 
 
 在 Magpie 侧边栏打开 **Auto Health**，使用顶部标签切换视图。也可以用方向键切换标签。
 
-- **路由设置** 支持切换健康度优先和账号顺序优先。按额度管理、熔断与恢复、速度权重分组调整参数。展开「高级试探设置」可调整试探行为，展开「已保存的配置」可查看 JSON。
+- **路由设置** 可选健康加权、账号顺序和智能调权。选择账号顺序后可设置切回方式，选择智能调权后可设置偏好。稳定后切回和智能调权共用恢复时间。高级试探参数和已保存的 JSON 可在下方展开查看。
 - **提速对比** 支持选择或拖入本机日志，按分组和模型查看首字延迟与生成速度的变化。
 - **保存并生效** 将设置写回插件自己的 `options`，下次路由生效。「填入默认值」只修改当前表单，需要保存才会生效。两个标签共用同一份表单，切换时保留修改。
 
@@ -174,7 +183,10 @@ The page runs in a sandboxed iframe without network access. It reads and writes 
 | `halfLifeMin` | `number` | `3` | Half-life in minutes for exponential fault penalty decay / 健康惩罚分指数衰减半衰期（分钟） |
 | `ttftBaseMs` | `number` | `4000` | Baseline TTFT in milliseconds for speed weighting / 首字延迟速度调权基准（毫秒） |
 | `tpsBase` | `number` | `100` | Baseline decode throughput in tokens/sec for EWMA TPS weighting and slow-decoder guard (`0` disables) / 纯解码吞吐加权基准（token/s，`0` 为关闭） |
-| `orderMode` | `'weighted' \| 'account'` | `'weighted'` | Healthy-tier ordering: `weighted` shuffles by `seat.weight × speedFactor × healthFactor`; `account` keeps the configured account order so the first healthy account takes the traffic and later accounts are only used once it is demoted. In `account` mode `seat.weight`, `ttftBaseMs` and `tpsBase` do not affect ordering / 健康层排序模式：`account` 下按账号配置顺序固定输出，前面的账号健康时独占流量；该模式下 `weight`、`ttftBaseMs`、`tpsBase` 不影响排序 |
+| `orderMode` | `weighted` / `account` / `adaptive` | `weighted` | Healthy-seat ordering / 健康加权、账号顺序或智能调权 |
+| `adaptiveProfile` | `fast` / `balanced` / `stable` | `balanced` | Adaptive preference / 智能调权的极速、均衡、稳定偏好 |
+| `accountRecovery` | `immediate` / `stable` / `sticky` | `immediate` | Account failback / 立即切回、稳定后切回、用完再切回 |
+| `recoverySec` | `number` | `60` | Recovery interval, 1–3600 seconds / 智能调权渐进恢复或稳定后切回的观察秒数 |
 | `circuitThreshold` | `number` | `2` | Consecutive faults before tripping the per-seat circuit breaker (`0` disables) / 连续几次故障触发临时熔断（`0` 为关闭） |
 | `circuitCooldownMin` | `number` | `3` | Initial circuit-breaker cooldown minutes before a single half-open probe (exponentially backs off up to 15m) / 临时熔断初始冷却分钟数（试探仍失败则指数退避，上限 15 分钟） |
 | `balanceProbeMin` | `number` | `15` | Minutes between balance probes for a host-quota-evicted seat (doubles on a failed probe up to 120 min) / 宿主额度降级座位的复核试探间隔（分钟），试探仍失败则翻倍，上限 120 分钟 |
@@ -185,6 +197,8 @@ The page runs in a sandboxed iframe without network access. It reads and writes 
 | `probeRepromoteMs` | `number` | `15000` | Minimum interval between re-promotions of a probing seat / 试探期间再次置顶的最小间隔（毫秒） |
 | `probeRepromoteMax` | `number` | `3` | Maximum promotions of a probing seat per window (the probe decision counts as the first) / 单个试探窗口内最多置顶次数（含首次） |
 
+旧配置的 `probeCooldownMs`、`halfLifeMs`、`circuitCooldownMs`、`balanceProbeMs` 和 `probePassGraceMs` 优先于对应的分钟参数。设置页将有效值换算成分钟显示，修改并保存时同步更新已有的毫秒参数。
+
 ---
 
 ## Limitations / 已知限制
@@ -193,7 +207,7 @@ The page runs in a sandboxed iframe without network access. It reads and writes 
 - **`onUsage` delivery is asynchronous** through Magpie's bounded queue; under extreme bursts rows may be dropped, so health updates are best-effort and eventually consistent.
 - **Single-candidate groups** are not routed through the strategy by Magpie, so demotion ordering cannot affect them.
 - **Account-order mode and session affinity / 账号顺序模式与会话亲和**：`orderMode: 'account'` only shapes the order this strategy returns; Magpie's session affinity still runs afterwards, so a warm conversation keeps the seat that answered last. Fixed account order therefore takes effect on new sessions and cache-miss requests. / 会话亲和会让热会话继续粘住上一轮座位，固定账号顺序主要作用于新会话与未命中缓存的请求。
-- **In-memory state** is lost on plugin/runtime restart.
+- **In-memory state** is lost on plugin/runtime restart. After 30 minutes of inactivity, stale measurements and idle pool choices expire. Outstanding cooldowns are retained.
 - **Magpie's session affinity runs after the strategy.** For a warm conversation Magpie keeps the seat that answered last ahead of the order this strategy returns (`internal/gateway/affinity.go`, `session`/`turn`/`cache`), so a demoted seat is not always the one a probe request reaches. The probe therefore matches any usage row that *started* inside its window, is re-promoted on a throttle (see above), and an empty window does not escalate the backoff.
 
 ---
