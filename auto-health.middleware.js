@@ -715,7 +715,7 @@ function startProbe(rec, now, cfg) {
     // If all seats are cooling, the chosen fallback is a real probe too.
     if (probe === rec.circuit && !probe.openUntil) continue
     probe.probeStartedAt = now
-    if (probe.outerProbe && probe.probeUntil > now) {
+    if (probe.outerProbe && probe.probeUntil >= now) {
       // Reactivate a carried live outer probe window without pushing probeFrom past now.
       probe.probeUntil = Math.max(probe.probeUntil, probeUntil)
     } else {

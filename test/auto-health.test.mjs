@@ -2152,3 +2152,52 @@ for (const status of [402, 500]) {
     assert.deepEqual(mod.strategies['weight-health']({}, [a, d], opts), [0, 1])
   })
 }
+
+for (const outcome of [200, 402]) {
+  test(`re-probe at exact outer probeUntil boundary accepts time=now ${outcome} and rejects stale T/T+200`, async t => {
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    t.mock.timers.enable({ apis: ['Date'], now })
+    const mod = await fresh()
+    const opts = { orderMode: 'account' }
+    const a = seat('a')
+    const b = seat('b')
+    const c = seat('c')
+    mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+    mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+    const started = Date.now()
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+    t.mock.timers.tick(500)
+    a.resting = true
+    a.soon = [started + 5000]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(4600) // T+5100: outer probe starts (probeUntil = T+305100)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    t.mock.timers.tick(400) // T+5500: inner failure settles pendingError
+    mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+    t.mock.timers.tick(400) // T+5900: lift block -> passive carried outer window
+    a.resting = false
+    a.soon = []
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(50) // T+5950: re-block with soon exactly at probeUntil (T+305100)
+    a.resting = true
+    a.soon = [started + 305_100]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(299_150) // T+305100: exact boundary now === probeUntil
+    const boundary = Date.now()
+    assert.equal(boundary, started + 305_100)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    // Stale T / T+200 replies remain rejected.
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 200 }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    // Probe reply at exact time=now is accepted instead of dropped.
+    mod.onUsage(row({ provider: 'a', status: outcome, output: outcome === 200 ? 10 : 0, time: boundary }), opts)
+    if (outcome === 200) {
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    } else {
+      // Window is closed by the accepted 402 failure: subsequent 200 at boundary cannot restore A.
+      mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: boundary }), opts)
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    }
+  })
+}
