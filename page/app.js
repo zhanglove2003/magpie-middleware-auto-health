@@ -1,7 +1,7 @@
 (async () => {
   "use strict"
 
-  const VERSION = "1.3.1"
+  const VERSION = "1.4.0"
 
   const DEFAULTS = {
     exhaustedThreshold: 99.5,
