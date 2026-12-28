@@ -125,6 +125,93 @@
   let pendingReport
   let selectedGroup = ""
   let labels = []
+  let reloadBlocked = false
+
+  const STATE_KEY = "__autoHealth"
+  function readSavedState() {
+    try {
+      const raw = window.name
+      if (!raw || raw[0] !== "{") return null
+      const parsed = JSON.parse(raw)
+      if (!parsed || parsed[STATE_KEY] !== 1) return null
+      window.name = ""
+      return parsed
+    } catch {
+      return null
+    }
+  }
+
+  function serviceUrl() {
+    const port = Number(options?.comparisonPort)
+    const localPort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 34783
+    if (window.location?.protocol === "http:" && window.location?.hostname === "127.0.0.1" &&
+        Number(window.location.port) !== localPort) {
+      return "http://127.0.0.1:" + localPort + "/"
+    }
+    return "./"
+  }
+
+  function captureDraft() {
+    const fields = {}
+    for (const f of FIELDS) fields[f.key] = $("f-" + f.key).value
+    return {
+      mode,
+      profile: profile.value,
+      recovery: recovery.value,
+      since: since.value,
+      days: days.value,
+      scope: selectedGroup,
+      fields
+    }
+  }
+
+  function reloadService() {
+    if (!window.location || typeof window.location.replace !== "function") return false
+    const tab = $("comparePanel").hidden ? "settings" : "compare"
+    const payload = {
+      [STATE_KEY]: 1,
+      tab,
+      days: days.value,
+      since: since.value,
+      scope: selectedGroup,
+      draft: loaded && formState() !== snapshot ? captureDraft() : null,
+      autoReloaded: true
+    }
+    try {
+      window.name = JSON.stringify(payload)
+    } catch {}
+    reloadBlocked = true
+    window.location.replace(serviceUrl())
+    return true
+  }
+
+  function restoreSavedState(state) {
+    if (!state) return
+    reloadBlocked = !!state.autoReloaded
+    if (state.days && [...days.options].some(o => o.value === state.days)) days.value = state.days
+    if (typeof state.since === "string") since.value = state.since
+    if (typeof state.scope === "string") selectedGroup = state.scope
+    if (state.draft) {
+      const d = state.draft
+      if (typeof d.profile === "string" && [...profile.options].some(o => o.value === d.profile)) {
+        profile.value = d.profile
+      }
+      if (typeof d.recovery === "string" && [...recovery.options].some(o => o.value === d.recovery)) {
+        recovery.value = d.recovery
+      }
+      if (d.fields && typeof d.fields === "object") {
+        for (const f of FIELDS) {
+          if (typeof d.fields[f.key] === "string") $("f-" + f.key).value = d.fields[f.key]
+        }
+      }
+      if (typeof d.since === "string") since.value = d.since
+      if (typeof d.mode === "string") setMode(d.mode)
+      edited()
+    }
+    if (state.tab === "compare") showTab($("compareTab"))
+  }
+
+  const pendingState = readSavedState()
 
   function drawMetrics() {
     const group = groups[scope.selectedIndex]
@@ -187,8 +274,10 @@
     $("compareSummary").textContent = ""
     report.hidden = true
     const refresh = $("compareRefresh")
+    const reload = $("compareReload")
     refresh.hidden = !!file || !automatic
     refresh.disabled = false
+    reload.hidden = true
     $("compareSource").textContent = file ? "本地文件 · " + file.name : automatic ? "网关日志 · 自动读取" : "手动读取本地日志"
     if (!automatic) manual.open = true
     $("compareClear").hidden = !file
@@ -215,6 +304,7 @@
         result = await automatic(cut, count, pendingReport.signal)
       }
       if (!result || id !== revision) return
+      reloadBlocked = false
       const skipped = result.invalid ? " 已跳过 " + result.invalid + " 行无效 JSON。" : ""
       if (!Number.isFinite(result.first)) return note("没有找到含首字时间的有效请求，请检查日志。" + skipped)
       const range = "日志有效范围 " + format(result.first) + " 至 " + format(result.last) + "。"
@@ -231,9 +321,19 @@
       report.hidden = false
     } catch (err) {
       if (id !== revision) return
+      if (!file && err && err.status === 403) {
+        if (!reloadBlocked && reloadService()) return
+        manual.open = true
+        reload.hidden = false
+        note(err.message)
+        return
+      }
       manual.open = true
       if (file) note("读取失败，请重新选择 usage.jsonl。" + (err.message || ""))
-      else note(err instanceof TypeError ? "暂时无法连接网关统计服务，请刷新或手动选择日志。" : err.message)
+      else {
+        if (err instanceof TypeError) reload.hidden = false
+        note(err instanceof TypeError ? "暂时无法连接网关统计服务，请刷新或手动选择日志。" : err.message)
+      }
     } finally {
       if (id === revision) refresh.disabled = false
     }
@@ -268,6 +368,7 @@
     compare()
   })
   $("compareRefresh").addEventListener("click", compare)
+  $("compareReload").addEventListener("click", reloadService)
   since.addEventListener("change", compare)
   days.addEventListener("change", compare)
   scope.addEventListener("change", drawMetrics)
@@ -492,6 +593,7 @@
     loaded = true
     $("saveBtn").disabled = false
     say("保存后，下次路由生效")
+    restoreSavedState(pendingState)
   } catch (e) {
     $("jsonLabel").textContent = "默认配置（JSON）"
     say("读取设置失败，请重新打开页面。" + (e.message || ""), "err")

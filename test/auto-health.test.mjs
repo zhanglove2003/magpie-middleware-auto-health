@@ -1610,3 +1610,46 @@ test('a stale success cannot boost adaptive speed or reduce a newer penalty', as
   s.usage(200, { time: started, output: 500, ttftMs: 100, ms: 600 })
   assert.equal(share(s), reduced)
 })
+
+for (const [label, opts] of [
+  ['default cooldown', { probeCooldownMs: 60_000 }],
+  ['short cooldown', { circuitCooldownMs: 500, probeCooldownMs: 60_000 }],
+]) {
+  test('late 200 from a failed fallback probe cannot close the next round (' + label + ')', async t => {
+    const s = await scenario(t, opts)
+    const c = seat('healthy')
+    s.usage(401)
+    s.usage(402, { provider: 'backup' })
+    assert.deepEqual(s.order(), [0, 1]) // round 1 fallback probe on p
+    const earlier = Date.now()
+    s.tick(50)
+    s.usage(500) // round 1 fails
+    assert.deepEqual(s.order(), [0, 1]) // round 2 fallback probe on p
+    s.usage(200, { time: earlier }) // late 200 from round 1 before the 500
+    assert.deepEqual(s.order('check', [s.seats[0], c]), [1, 0])
+    s.usage(200) // round 2's own success closes the circuit
+    assert.deepEqual(s.order('check', [s.seats[0], c]), [0, 1])
+  })
+}
+
+test('a 402 keeps its first valid host quota reading even when that reading blocks the seat', async t => {
+  const s = await scenario(t)
+  s.usage(402)
+  Object.assign(s.seats[0], { known: true, used: 100 })
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 5
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('a host quota block after a 402 preserves an earlier below-threshold baseline', async t => {
+  const s = await scenario(t)
+  s.usage(402)
+  Object.assign(s.seats[0], { known: true, used: 30 })
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 100
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 30
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 29
+  assert.deepEqual(s.order(), [0, 1])
+})

@@ -10,7 +10,11 @@
       method: "POST", body: key, credentials: "omit", redirect: "error", signal
     })
     if (response.status === 404) throw new Error("网关还没有 usage.jsonl，请在产生请求后刷新。")
-    if (response.status === 403) throw new Error("统计服务已重启，请重新打开 Auto Health。")
+    if (response.status === 403) {
+      const error = new Error("统计服务已重启，请重新加载页面。")
+      error.status = 403
+      throw error
+    }
     if (!response.ok) throw new Error("暂时无法读取网关日志，请稍后刷新。")
     return response.json()
   }

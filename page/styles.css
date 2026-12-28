@@ -131,9 +131,9 @@ details + details { border-top: 1px solid var(--line); }
 .compare-controls { display: grid; grid-template-columns: minmax(230px, 1.3fr) minmax(145px, 1fr); gap: 16px; margin-top: 18px; }
 .compare-controls label { min-width: 0; font-size: 13px; font-weight: 600; }
 .compare-controls :is(input, select) { display: block; width: 100%; height: 40px; margin-top: 6px; font-weight: 400; }
-.data-source { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-#compareSource { color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
-#compareRefresh { flex: none; padding: 5px 14px; }
+.data-source { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+#compareSource { margin-right: auto; color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
+#compareRefresh, #compareReload { flex: none; padding: 5px 14px; }
 #comparePeriod { margin-top: 12px; }
 #manualLog { margin-top: 12px; border-top: 1px solid var(--line); }
 #manualLog summary { padding: 12px 0 0; font-size: 13px; }
