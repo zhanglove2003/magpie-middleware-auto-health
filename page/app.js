@@ -142,10 +142,12 @@
   }
 
   function serviceUrl() {
+    const loc = window.location
+    if (loc?.pathname && /\/_magpie\/service(?:\/|$)/.test(loc.pathname)) return "./"
     const port = Number(options?.comparisonPort)
     const localPort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 34783
-    if (window.location?.protocol === "http:" && window.location?.hostname === "127.0.0.1" &&
-        Number(window.location.port) !== localPort) {
+    if (loc?.protocol === "http:" && loc?.hostname === "127.0.0.1" &&
+        loc.pathname === "/" && Number(loc.port) !== localPort) {
       return "http://127.0.0.1:" + localPort + "/"
     }
     return "./"

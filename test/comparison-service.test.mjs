@@ -150,7 +150,7 @@ function createElement(tag, id = '') {
   return el
 }
 
-async function mountApp({ getHandler, savedOptions, onSave, windowName, replace }) {
+async function mountApp({ getHandler, savedOptions, onSave, windowName, replace, location }) {
   const html = await (await getHandler()(new Request('http://' + host + '/', { headers: { host } }))).text()
   const key = html.match(/src="service-bridge.js" data-key="([^"]+)"/)[1]
   const bridgeSrc = readFileSync(new URL('../page/service-bridge.js', import.meta.url), 'utf8')
@@ -208,7 +208,7 @@ async function mountApp({ getHandler, savedOptions, onSave, windowName, replace 
   for (const id of ['recoveryFields', 'quotaFields', 'healthFields', 'speedFields', 'advancedFields']) origAppend(id)
   const win = {
     name: windowName,
-    location: { protocol: 'http:', hostname: '127.0.0.1', port: String(port), replace },
+    location: { protocol: 'http:', hostname: '127.0.0.1', port: String(port), pathname: '/', ...(location || {}), replace },
     addEventListener() {},
   }
   win.parent = win
@@ -319,4 +319,43 @@ test('comparison recovers via one-shot reload after host restart, keeps unsaved 
   assert.equal(thirdRedirects.length, 0)
   assert.equal(third.el('compareReload').hidden, false)
   assert.equal(third.el('manualLog').open, true)
+})
+
+test('comparison reload preserves Web proxy path and switches port only on direct desktop service', async t => {
+  const { directory } = await fixture(t)
+  const cases = [
+    {
+      label: 'local Magpie Web proxy',
+      location: { protocol: 'http:', hostname: '127.0.0.1', port: '3430', pathname: '/_magpie/plugin/fixture/_magpie/service/' },
+      savedOptions: { comparisonPort: 34783 },
+      expected: './',
+    },
+    {
+      label: 'HTTPS reverse proxy',
+      location: { protocol: 'https:', hostname: 'magpie.example.com', port: '', pathname: '/_magpie/plugin/fixture/_magpie/service/' },
+      savedOptions: { comparisonPort: 34783 },
+      expected: './',
+    },
+    {
+      label: 'direct desktop service with changed port',
+      location: { protocol: 'http:', hostname: '127.0.0.1', port: '34783', pathname: '/' },
+      savedOptions: { comparisonPort: 35001 },
+      expected: 'http://127.0.0.1:35001/',
+    },
+  ]
+  for (const c of cases) {
+    const handler = pageHandler(directory, port)
+    const redirects = []
+    const app = await mountApp({
+      getHandler: () => async req => req.method === 'POST' ? new Response(null, { status: 403 }) : handler(req),
+      savedOptions: c.savedOptions,
+      windowName: '',
+      location: c.location,
+      onSave: async next => ({ ...next }),
+      replace: url => redirects.push(url),
+    })
+    app.el('compareTab').click()
+    await new Promise(r => setTimeout(r, 30))
+    assert.deepEqual(redirects, [c.expected], c.label)
+  }
 })

@@ -608,7 +608,9 @@ function syncHostQuota(rec, seat, now, cfg) {
   if (!resting && !(known && used >= cfg.exhaustedThreshold)) {
     // A temporary host block must not erase an earlier HTTP 402.
     if (prev && prev.pendingError) {
-      prev = prev.pendingError
+      const pending = prev.pendingError
+      pending.probeAfter = Math.max(pending.probeAfter || 0, prev.probeAfter || 0)
+      prev = pending
       rec.exhausted = prev
     }
     if (prev && prev.source === 'quota') {
@@ -633,7 +635,10 @@ function syncHostQuota(rec, seat, now, cfg) {
   const soonMs = maxSoonMs(seat.soon)
   const cap = now + cfg.balanceProbeMs
   rec.exhausted = newHostQuotaRecord(reason, soonMs > now ? Math.min(soonMs, cap) : cap)
-  if (prev) rec.exhausted.pendingError = prev
+  if (prev) {
+    rec.exhausted.probeAfter = prev.probeAfter || 0
+    rec.exhausted.pendingError = prev
+  }
   console.log(`auto-health: evicted ${rec.key} (${reason})`)
   return true
 }
@@ -756,7 +761,9 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
     // Keep the HTTP verdict if the host later loses its reading. The host's
     // balance probe schedule remains independent of this fallback cooldown.
     if (exMatch || !prev.pendingError || now >= prev.pendingError.until) {
-      prev.pendingError = newPaymentError(rec, cls.reason, now, cfg)
+      const nextErr = newPaymentError(rec, cls.reason, now, cfg)
+      nextErr.probeAfter = Math.max(prev.probeAfter || 0, prev.pendingError?.probeAfter || 0, exMatch ? now : 0)
+      prev.pendingError = nextErr
     }
     // Other in-flight 402s cannot push the host's balance ladder.
     if (exMatch) {

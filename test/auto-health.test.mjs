@@ -1653,3 +1653,30 @@ test('a host quota block after a 402 preserves an earlier below-threshold baseli
   s.seats[0].used = 29
   assert.deepEqual(s.order(), [0, 1])
 })
+
+test('losing host quota after a failed balance probe retains the probe boundary', async t => {
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const mod = await fresh()
+  const opts = { orderMode: 'account' }
+  const a = seat('a', { known: true, used: 100 })
+  const b = seat('b')
+  const c = seat('c')
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [1, 0])
+  t.mock.timers.tick(15 * 60_000)
+  const started = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1]) // round 1 balance probe
+  t.mock.timers.tick(100)
+  mod.onUsage(row({ provider: 'a', status: 402, time: started + 10 }), opts) // round 1 fails
+  t.mock.timers.tick(10)
+  a.known = false // host loses quota reading; pendingError takes over
+  mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+  t.mock.timers.tick(10)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1]) // round 2 fallback probe
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(10)
+  mod.onUsage(row({ provider: 'a', status: 200, time: started }), opts) // late 200 from round 1
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  mod.onUsage(row({ provider: 'a', status: 200, time: Date.now() }), opts) // round 2 succeeds
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+})
