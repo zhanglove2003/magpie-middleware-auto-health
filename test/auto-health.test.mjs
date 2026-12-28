@@ -1610,3 +1610,594 @@ test('a stale success cannot boost adaptive speed or reduce a newer penalty', as
   s.usage(200, { time: started, output: 500, ttftMs: 100, ms: 600 })
   assert.equal(share(s), reduced)
 })
+
+for (const [label, opts] of [
+  ['default cooldown', { probeCooldownMs: 60_000 }],
+  ['short cooldown', { circuitCooldownMs: 500, probeCooldownMs: 60_000 }],
+]) {
+  test('late 200 from a failed fallback probe cannot close the next round (' + label + ')', async t => {
+    const s = await scenario(t, opts)
+    const c = seat('healthy')
+    s.usage(401)
+    s.usage(402, { provider: 'backup' })
+    assert.deepEqual(s.order(), [0, 1]) // round 1 fallback probe on p
+    const earlier = Date.now()
+    s.tick(50)
+    s.usage(500) // round 1 fails
+    assert.deepEqual(s.order(), [0, 1]) // round 2 fallback probe on p
+    s.usage(200, { time: earlier }) // late 200 from round 1 before the 500
+    assert.deepEqual(s.order('check', [s.seats[0], c]), [1, 0])
+    s.usage(200) // round 2's own success closes the circuit
+    assert.deepEqual(s.order('check', [s.seats[0], c]), [0, 1])
+  })
+}
+
+test('a 402 keeps its first valid host quota reading even when that reading blocks the seat', async t => {
+  const s = await scenario(t)
+  s.usage(402)
+  Object.assign(s.seats[0], { known: true, used: 100 })
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 5
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('a host quota block after a 402 preserves an earlier below-threshold baseline', async t => {
+  const s = await scenario(t)
+  s.usage(402)
+  Object.assign(s.seats[0], { known: true, used: 30 })
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 100
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 30
+  assert.deepEqual(s.order(), [1, 0])
+  s.seats[0].used = 29
+  assert.deepEqual(s.order(), [0, 1])
+})
+
+test('losing host quota after a failed balance probe retains the probe boundary', async t => {
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const mod = await fresh()
+  const opts = { orderMode: 'account' }
+  const a = seat('a', { known: true, used: 100 })
+  const b = seat('b')
+  const c = seat('c')
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [1, 0])
+  t.mock.timers.tick(15 * 60_000)
+  const started = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1]) // round 1 balance probe
+  t.mock.timers.tick(100)
+  mod.onUsage(row({ provider: 'a', status: 402, time: started + 10 }), opts) // round 1 fails
+  t.mock.timers.tick(10)
+  a.known = false // host loses quota reading; pendingError takes over
+  mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+  t.mock.timers.tick(10)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1]) // round 2 fallback probe
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(10)
+  mod.onUsage(row({ provider: 'a', status: 200, time: started }), opts) // late 200 from round 1
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  mod.onUsage(row({ provider: 'a', status: 200, time: Date.now() }), opts) // round 2 succeeds
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+})
+
+for (const [label, block, unBlock] of [
+  ['resting', s => { s.resting = true }, s => { s.resting = false }],
+  ['quota-100', s => { s.known = true; s.used = 100 }, s => { s.known = false }],
+]) {
+  test('402 during paused 402 fallback probe rejects late 200 (' + label + ')', async t => {
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    t.mock.timers.enable({ apis: ['Date'], now })
+    const mod = await fresh()
+    const opts = { orderMode: 'account' }
+    const a = seat('a')
+    const b = seat('b')
+    const c = seat('c')
+    mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+    mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+    const started = Date.now()
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1]) // fallback probe on a
+    t.mock.timers.tick(500)
+    block(a)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(500)
+    mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts) // probe fails while paused
+    t.mock.timers.tick(400)
+    unBlock(a)
+    t.mock.timers.tick(100)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(100)
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts) // late 200 from T
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(500)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  })
+
+  test('402 during paused 60m 402 probe rejects late 200 in next round (' + label + ')', async t => {
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    t.mock.timers.enable({ apis: ['Date'], now })
+    const mod = await fresh()
+    const opts = { orderMode: 'account' }
+    const a = seat('a')
+    const b = seat('b')
+    const c = seat('c')
+    mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+    t.mock.timers.tick(60 * 60_000)
+    const started = Date.now()
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1]) // 60m probe on a
+    t.mock.timers.tick(500)
+    block(a)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(500)
+    mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts) // probe fails while paused
+    t.mock.timers.tick(400)
+    unBlock(a)
+    mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+    t.mock.timers.tick(50)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1]) // round 2 fallback on a
+    t.mock.timers.tick(150)
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts) // late 200 from round 1
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: Date.now() }), opts) // round 2 succeeds
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+  })
+}
+
+test('500 during paused 402 probe closes the inner window and rejects late 200', async t => {
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const mod = await fresh()
+  const opts = { orderMode: 'account' }
+  const a = seat('a')
+  const b = seat('b')
+  const c = seat('c')
+  mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+  mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+  const started = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+  t.mock.timers.tick(500)
+  a.resting = true
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(500)
+  mod.onUsage(row({ provider: 'a', status: 500, time: started + 200 }), opts)
+  t.mock.timers.tick(400)
+  a.resting = false
+  t.mock.timers.tick(100)
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+})
+
+for (const [label, block, unBlock] of [
+  ['resting', (s, soon) => { s.resting = true; s.soon = [soon] }, s => { s.resting = false; s.soon = [] }],
+  ['quota-100', (s, soon) => { s.known = true; s.used = 100; s.soon = [soon] }, s => { s.known = false; s.soon = [] }],
+]) {
+  for (const status of [402, 500]) {
+    test('soon-triggered outer quota probe still settles inner 402 probe failure (' + label + ', ' + status + ')', async t => {
+      const now = Date.parse('2026-06-01T12:00:00Z')
+      t.mock.timers.enable({ apis: ['Date'], now })
+      const mod = await fresh()
+      const opts = { orderMode: 'account' }
+      const a = seat('a')
+      const b = seat('b')
+      const c = seat('c')
+      mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+      mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+      const started = Date.now()
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1]) // round 1 inner fallback probe
+      t.mock.timers.tick(500)
+      block(a, started + 5000)
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+      t.mock.timers.tick(4600) // T+5100: outer quota probe starts via soon
+      const outerStarted = Date.now()
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+      t.mock.timers.tick(400) // T+5500: inner probe fails while outer probe is live
+      mod.onUsage(row({ provider: 'a', status, time: started + 200 }), opts)
+      t.mock.timers.tick(400) // T+5900: host lifts pause without outer reply
+      unBlock(a)
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+      t.mock.timers.tick(100) // T+6000: late 200 from T must be ignored
+      mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+      t.mock.timers.tick(500)
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+
+      // Verify the outer quota probe itself is not marked failed by the inner 402/500:
+      // its own 200 still restores a seat while the host block is active.
+      const mod2 = await fresh()
+      const a2 = seat('a')
+      const b2 = seat('b')
+      const c2 = seat('c')
+      mod2.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+      mod2.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+      const t0 = Date.now()
+      assert.deepEqual(mod2.strategies['weight-health']({}, [a2, b2], opts), [0, 1])
+      t.mock.timers.tick(500)
+      block(a2, t0 + 5000)
+      assert.deepEqual(mod2.strategies['weight-health']({}, [a2, c2], opts), [1, 0])
+      t.mock.timers.tick(4600)
+      const tOuter = Date.now()
+      assert.deepEqual(mod2.strategies['weight-health']({}, [a2, c2], opts), [0, 1])
+      t.mock.timers.tick(400)
+      mod2.onUsage(row({ provider: 'a', status, time: t0 + 200 }), opts)
+      t.mock.timers.tick(100)
+      mod2.onUsage(row({ provider: 'a', status: 200, output: 10, time: tOuter }), opts)
+      assert.deepEqual(mod2.strategies['weight-health']({}, [a2, c2], opts), [0, 1])
+      assert.ok(outerStarted > started)
+    })
+  }
+}
+
+for (const trigger of ['fallback', '60m']) {
+  for (const [label, block, unBlock] of [
+    ['resting', (s, soon) => { s.resting = true; s.soon = [soon] }, s => { s.resting = false; s.soon = [] }],
+    ['quota-100', (s, soon) => { s.known = true; s.used = 100; s.soon = [soon] }, s => { s.known = false; s.soon = [] }],
+  ]) {
+    for (const status of [402, 500]) {
+      for (const outerOffset of [5100, 5700]) {
+        test(`outer quota probe 200 survives lifted host block (${trigger}, ${label}, ${status}, T+${outerOffset})`, async t => {
+          const now = Date.parse('2026-06-01T12:00:00Z')
+          t.mock.timers.enable({ apis: ['Date'], now })
+          const mod = await fresh()
+          const opts = { orderMode: 'account' }
+          const a = seat('a')
+          const b = seat('b')
+          const c = seat('c')
+          mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+          if (trigger === 'fallback') {
+            mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+          } else {
+            t.mock.timers.tick(60 * 60_000)
+          }
+          const started = Date.now()
+          assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+          t.mock.timers.tick(500)
+          block(a, started + 5000)
+          assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+          t.mock.timers.tick(4600) // T+5100: outer quota probe starts via soon
+          assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+          t.mock.timers.tick(400) // T+5500: inner probe fails while outer probe is live
+          mod.onUsage(row({ provider: 'a', status, time: started + 200 }), opts)
+          t.mock.timers.tick(400) // T+5900: lift pause and route before outer 200 arrives
+          unBlock(a)
+          assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+          t.mock.timers.tick(50) // T+5950: stale inner 200 from T stays rejected
+          mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+          assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+          t.mock.timers.tick(50) // T+6000: outer probe's own 200 restores A
+          mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + outerOffset }), opts)
+          assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+        })
+      }
+    }
+  }
+}
+
+test('preserved outer probe does not repromote during cooldown or accept arbitrary cooldown 200', async t => {
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const mod = await fresh()
+  const opts = { orderMode: 'account' }
+  const a = seat('a')
+  const b = seat('b')
+  const c = seat('c')
+  mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+  mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+  const started = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+  t.mock.timers.tick(500)
+  a.resting = true
+  a.soon = [started + 5000]
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(4600) // T+5100
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+  t.mock.timers.tick(400) // T+5500
+  mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+  t.mock.timers.tick(400) // T+5900
+  a.resting = false
+  a.soon = []
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  // Past PROBE_REPROMOTE_MS (15s): must stay cooling, not repromote while pendingError.until is active.
+  t.mock.timers.tick(20_000) // T+25900
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  // Arbitrary 200 from before the outer probe window stays rejected.
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 500 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  // Outer probe's own 200 still restores A.
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 5100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+})
+
+for (const circuitTimeOffset of [500, 5950]) {
+  test(`preserved outer probe 200 does not bypass an independent open circuit (401 at T+${circuitTimeOffset})`, async t => {
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    t.mock.timers.enable({ apis: ['Date'], now })
+    const mod = await fresh()
+    const opts = { orderMode: 'account' }
+    const a = seat('a')
+    const b = seat('b')
+    const c = seat('c')
+    mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+    mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+    const started = Date.now()
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+    t.mock.timers.tick(500)
+    a.resting = true
+    a.soon = [started + 5000]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(4600) // T+5100
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    t.mock.timers.tick(400) // T+5500
+    mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+    t.mock.timers.tick(400) // T+5900
+    a.resting = false
+    a.soon = []
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(50) // T+5950: independent 401 trips circuit
+    mod.onUsage(row({ provider: 'a', status: 401, time: started + circuitTimeOffset }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(50) // T+6000: outer 200 must not clear the open circuit
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 5100 }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  })
+}
+
+test('outer probe window survives host re-block flicker before outer 200 arrives', async t => {
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const mod = await fresh()
+  const opts = { orderMode: 'account' }
+  const a = seat('a')
+  const b = seat('b')
+  const c = seat('c')
+  mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+  mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+  const started = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+  t.mock.timers.tick(500)
+  a.resting = true
+  a.soon = [started + 5000]
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(4600) // T+5100
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+  t.mock.timers.tick(400) // T+5500
+  mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+  t.mock.timers.tick(400) // T+5900: lift block
+  a.resting = false
+  a.soon = []
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(50) // T+5950: re-block before outer 200 arrives
+  a.resting = true
+  a.soon = [started + 20_000]
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(50) // T+6000: old T 200 rejected, outer 200 restores
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 5100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+})
+
+test('expired-but-undecided outer probe window survives lift and still accepts late outer 200', async t => {
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const mod = await fresh()
+  const opts = { orderMode: 'account' }
+  const a = seat('a')
+  const b = seat('b')
+  const c = seat('c')
+  mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+  mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+  const started = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+  t.mock.timers.tick(500)
+  a.resting = true
+  a.soon = [started + 5000]
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(4600) // T+5100: outer probe starts
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+  t.mock.timers.tick(400) // T+5500: inner failure settles pendingError
+  mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+  t.mock.timers.tick(300_000) // T+305500: outer probe window times out empty
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  a.resting = false
+  a.soon = []
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 5100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+})
+
+test('when pendingError cooldown already elapsed before lift, live outer probe stays active without duplicate start', async t => {
+  const now = Date.parse('2026-06-01T12:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const mod = await fresh()
+  const opts = { orderMode: 'account' }
+  const a = seat('a')
+  const b = seat('b')
+  const c = seat('c')
+  mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+  t.mock.timers.tick(60 * 60_000)
+  const started = Date.now()
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+  t.mock.timers.tick(500)
+  a.resting = true
+  a.soon = [started + 5000]
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(4600) // T+5100: outer probe starts
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+  t.mock.timers.tick(800) // T+5900: lift block with no inner failure; pending.until already elapsed
+  a.resting = false
+  a.soon = []
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  t.mock.timers.tick(100) // T+6000: old T 200 rejected, outer 200 restores A
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+  mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 5100 }), opts)
+  assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+})
+
+for (const replyOffset of [20_000, 5100]) {
+  test(`re-block flicker with soon inside live outer window still accepts probe 200 (T+${replyOffset})`, async t => {
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    t.mock.timers.enable({ apis: ['Date'], now })
+    const mod = await fresh()
+    const opts = { orderMode: 'account' }
+    const a = seat('a')
+    const b = seat('b')
+    const c = seat('c')
+    mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+    mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+    const started = Date.now()
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+    t.mock.timers.tick(500)
+    a.resting = true
+    a.soon = [started + 5000]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(4600) // T+5100: outer probe starts
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    t.mock.timers.tick(400) // T+5500: inner failure settles pendingError
+    mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+    t.mock.timers.tick(400) // T+5900: lift block -> passive carried outer window
+    a.resting = false
+    a.soon = []
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(50) // T+5950: re-block with soon inside live window (T+20000 < T+305100)
+    a.resting = true
+    a.soon = [started + 20_000]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(14_050) // T+20000: new balance probe starts without pushing probeFrom past now
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    t.mock.timers.tick(100) // T+20100: stale T/T+200 rejected; probe reply restores A
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 200 }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + replyOffset }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+  })
+}
+
+for (const replyOffset of [10_000, 5100]) {
+  test(`fail-open while cooling with passive outer window still accepts probe 200 (T+${replyOffset})`, async t => {
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    t.mock.timers.enable({ apis: ['Date'], now })
+    const mod = await fresh()
+    const opts = { orderMode: 'account' }
+    const a = seat('a')
+    const b = seat('b')
+    const c = seat('c')
+    const d = seat('d')
+    mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+    mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+    const started = Date.now()
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+    t.mock.timers.tick(500)
+    a.resting = true
+    a.soon = [started + 5000]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(4600) // T+5100: outer probe starts
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    t.mock.timers.tick(400) // T+5500: inner failure settles pendingError
+    mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+    t.mock.timers.tick(400) // T+5900: lift block -> passive carried outer window
+    a.resting = false
+    a.soon = []
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(4100) // T+10000: c gets 402, fail-open picks a
+    mod.onUsage(row({ provider: 'c', status: 402, time: Date.now() }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    t.mock.timers.tick(100) // T+10100: stale T/T+200 rejected; probe reply restores A
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 200 }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, d], opts), [1, 0])
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + replyOffset }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, d], opts), [0, 1])
+  })
+}
+
+for (const status of [402, 500]) {
+  test(`outer probe ${status} failure after lift preserves probeAfter and rejects T+200 and T+5900`, async t => {
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    t.mock.timers.enable({ apis: ['Date'], now })
+    const mod = await fresh()
+    const opts = { orderMode: 'account' }
+    const a = seat('a')
+    const b = seat('b')
+    const c = seat('c')
+    mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+    mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+    const started = Date.now()
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+    t.mock.timers.tick(500)
+    a.resting = true
+    a.soon = [started + 5000]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(4600) // T+5100: outer probe starts
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    t.mock.timers.tick(400) // T+5500: inner failure settles pendingError
+    mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+    t.mock.timers.tick(400) // T+5900: lift block -> passive carried outer window
+    a.resting = false
+    a.soon = []
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(50) // T+5950: outer probe fails with 402/500
+    mod.onUsage(row({ provider: 'a', status, time: started + 5100 }), opts)
+    t.mock.timers.tick(50) // T+6000: c gets 402 after a; fail-open starts next round on a
+    mod.onUsage(row({ provider: 'c', status: 402, time: Date.now() }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 200 }), opts)
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 5900 }), opts)
+    const d = seat('d')
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, d], opts), [1, 0])
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: Date.now() }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, d], opts), [0, 1])
+  })
+}
+
+for (const outcome of [200, 402]) {
+  test(`re-probe at exact outer probeUntil boundary accepts time=now ${outcome} and rejects stale T/T+200`, async t => {
+    const now = Date.parse('2026-06-01T12:00:00Z')
+    t.mock.timers.enable({ apis: ['Date'], now })
+    const mod = await fresh()
+    const opts = { orderMode: 'account' }
+    const a = seat('a')
+    const b = seat('b')
+    const c = seat('c')
+    mod.onUsage(row({ provider: 'a', status: 402, time: Date.now() }), opts)
+    mod.onUsage(row({ provider: 'b', status: 402, time: Date.now() }), opts)
+    const started = Date.now()
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, b], opts), [0, 1])
+    t.mock.timers.tick(500)
+    a.resting = true
+    a.soon = [started + 5000]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(4600) // T+5100: outer probe starts (probeUntil = T+305100)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    t.mock.timers.tick(400) // T+5500: inner failure settles pendingError
+    mod.onUsage(row({ provider: 'a', status: 402, time: started + 200 }), opts)
+    t.mock.timers.tick(400) // T+5900: lift block -> passive carried outer window
+    a.resting = false
+    a.soon = []
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(50) // T+5950: re-block with soon exactly at probeUntil (T+305100)
+    a.resting = true
+    a.soon = [started + 305_100]
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    t.mock.timers.tick(299_150) // T+305100: exact boundary now === probeUntil
+    const boundary = Date.now()
+    assert.equal(boundary, started + 305_100)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    // Stale T / T+200 replies remain rejected.
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started }), opts)
+    mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: started + 200 }), opts)
+    assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    // Probe reply at exact time=now is accepted instead of dropped.
+    mod.onUsage(row({ provider: 'a', status: outcome, output: outcome === 200 ? 10 : 0, time: boundary }), opts)
+    if (outcome === 200) {
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [0, 1])
+    } else {
+      // Window is closed by the accepted 402 failure: subsequent 200 at boundary cannot restore A.
+      mod.onUsage(row({ provider: 'a', status: 200, output: 10, time: boundary }), opts)
+      assert.deepEqual(mod.strategies['weight-health']({}, [a, c], opts), [1, 0])
+    }
+  })
+}

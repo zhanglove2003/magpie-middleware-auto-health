@@ -489,18 +489,23 @@ function newProbeState() {
     probeStartedAt: 0,
     probeFrom: 0,
     probeUntil: 0,
+    probeAfter: 0,
     promoteCount: 0,
     lastPromoteAt: 0,
   }
 }
 
 // Retain a window for late replies only if it expired without a verdict.
-// A failed probe, or a successful balance probe, consumes the window.
-function finishProbe(probe, timedOut = false) {
+// A failed probe, or a successful balance probe, consumes the window and sets
+// a floor so the next round's routing slack cannot accept an earlier reply.
+function finishProbe(probe, timedOut = false, decidedAt = 0) {
+  const hadWindow = probe.probeStartedAt > 0 || probe.probeUntil > 0
   probe.probeStartedAt = 0
   if (!timedOut) {
+    if (hadWindow && decidedAt > 0) probe.probeAfter = Math.max(probe.probeAfter || 0, decidedAt)
     probe.probeFrom = 0
     probe.probeUntil = 0
+    probe.outerProbe = false
   }
 }
 
@@ -515,7 +520,7 @@ function tripCircuit(rec, c, reason, now, cfg, countTrip, cooldownMs) {
   c.reason = reason
   c.openUntil = now + cooldown
   c.openedAt = now
-  finishProbe(c, !countTrip)
+  finishProbe(c, !countTrip, countTrip ? now : 0)
   console.log(`auto-health: circuit open ${rec.key} (${reason}) for ${Math.round(cooldown / 1000)}s`)
 }
 
@@ -590,6 +595,30 @@ function matchesProbe(probe, rowTime) {
   return !!probe && probe.probeUntil > 0 && rowTime >= probe.probeFrom && rowTime <= probe.probeUntil
 }
 
+function carryProbeWindow(target, source, now) {
+  target.probeAfter = Math.max(target.probeAfter || 0, source.probeAfter || 0)
+  const newer =
+    source.probeUntil > 0 &&
+    (source.probeUntil > (target.probeUntil || 0) ||
+      (source.probeUntil === target.probeUntil && source.probeStartedAt > 0 && !target.probeStartedAt))
+  if (!newer) return
+  target.probeFrom = source.probeFrom
+  target.probeUntil = source.probeUntil
+  target.outerProbe = true
+  // Keep a live outer probe active only if the fallback cooldown has already elapsed;
+  // while cooling, retain the matching window passively so repromoteProbe cannot
+  // bypass pendingError.until and out-of-window auth errors can still trip the circuit.
+  if (source.probeStartedAt > 0 && now >= target.until) {
+    target.probeStartedAt = source.probeStartedAt
+    target.promoteCount = source.promoteCount || 0
+    target.lastPromoteAt = source.lastPromoteAt || 0
+  } else {
+    target.probeStartedAt = 0
+    target.promoteCount = 0
+    target.lastPromoteAt = 0
+  }
+}
+
 // A below-threshold poll can be older than the HTTP 402. Only a decrease in
 // usage proves replenishment. Without a baseline, remember the first reading.
 function syncHostQuota(rec, seat, now, cfg) {
@@ -598,17 +627,21 @@ function syncHostQuota(rec, seat, now, cfg) {
   const resting = seat.resting === true
   let prev = rec.exhausted
   rec.hostUsed = known ? used : null
+  // Record the first valid reading for a 402 before any host block moves it to pendingError.
+  const err = prev && prev.source === 'error' ? prev : prev?.pendingError
+  if (err && known && err.usedAtFailure == null) err.usedAtFailure = used
   if (!resting && !(known && used >= cfg.exhaustedThreshold)) {
     // A temporary host block must not erase an earlier HTTP 402.
     if (prev && prev.pendingError) {
-      prev = prev.pendingError
+      const pending = prev.pendingError
+      carryProbeWindow(pending, prev, now)
+      prev = pending
       rec.exhausted = prev
     }
     if (prev && prev.source === 'quota') {
       clearExhausted(rec, known ? 'credits-restored' : 'host-unrested', now)
-    } else if (prev && known) {
-      if (prev.usedAtFailure == null) prev.usedAtFailure = used
-      else if (used < prev.usedAtFailure) clearExhausted(rec, 'credits-restored', now)
+    } else if (prev && known && used < prev.usedAtFailure) {
+      clearExhausted(rec, 'credits-restored', now)
     }
     return false
   }
@@ -626,8 +659,27 @@ function syncHostQuota(rec, seat, now, cfg) {
   }
   const soonMs = maxSoonMs(seat.soon)
   const cap = now + cfg.balanceProbeMs
-  rec.exhausted = newHostQuotaRecord(reason, soonMs > now ? Math.min(soonMs, cap) : cap)
-  if (prev) rec.exhausted.pendingError = prev
+  const next = newHostQuotaRecord(reason, soonMs > now ? Math.min(soonMs, cap) : cap)
+  if (prev) {
+    next.probeAfter = prev.probeAfter || 0
+    if (prev.outerProbe && prev.probeUntil > 0) {
+      next.probeStartedAt = prev.probeStartedAt
+      next.probeFrom = prev.probeFrom
+      next.probeUntil = prev.probeUntil
+      next.promoteCount = prev.promoteCount || 0
+      next.lastPromoteAt = prev.lastPromoteAt || 0
+      next.outerProbe = true
+      // Detach from inner error so it cannot be replayed twice or shadow a later round.
+      prev.probeStartedAt = 0
+      prev.probeFrom = 0
+      prev.probeUntil = 0
+      prev.promoteCount = 0
+      prev.lastPromoteAt = 0
+      prev.outerProbe = false
+    }
+    next.pendingError = prev
+  }
+  rec.exhausted = next
   console.log(`auto-health: evicted ${rec.key} (${reason})`)
   return true
 }
@@ -663,11 +715,18 @@ function startProbe(rec, now, cfg) {
     // If all seats are cooling, the chosen fallback is a real probe too.
     if (probe === rec.circuit && !probe.openUntil) continue
     probe.probeStartedAt = now
-    // Routing slack must never overlap a previous, unanswered window.
-    probe.probeFrom = Math.max(now - PROBE_START_SLACK_MS, probe.probeUntil + 1)
-    probe.probeUntil = probeUntil
+    if (probe.outerProbe && probe.probeUntil >= now) {
+      // Reactivate a carried live outer probe window without pushing probeFrom past now.
+      probe.probeUntil = Math.max(probe.probeUntil, probeUntil)
+    } else {
+      // Routing slack must never overlap a previous window or a decided failure.
+      const floor = probe.probeAfter > 0 ? Math.min(now, probe.probeAfter + 1) : 0
+      probe.probeFrom = Math.max(now - PROBE_START_SLACK_MS, probe.probeUntil + 1, floor)
+      probe.probeUntil = probeUntil
+    }
     probe.promoteCount = 1 // the probe decision itself is the window's first promotion
     probe.lastPromoteAt = now
+    probe.outerProbe = false
     started = true
   }
   if (started) console.log(`auto-health: half-open probe ${rec.key}`)
@@ -704,7 +763,7 @@ function acceptSuccess(rec, rowTime, now) {
     if (ex.source === 'quota') {
       ex.probePassedAt = now
       ex.pendingError = null
-      finishProbe(ex)
+      finishProbe(ex, false, now)
       ex.until = 0
     } else {
       rec.exhausted = null
@@ -723,7 +782,7 @@ function acceptSuccess(rec, rowTime, now) {
 }
 
 function failBalanceProbe(rec, ex, reason, now, cfg) {
-  finishProbe(ex)
+  finishProbe(ex, false, now)
   ex.balanceTries = Math.min(4, ex.balanceTries + 1)
   const cooldown = balanceCooldownFor(ex.balanceTries, cfg)
   ex.until = now + cooldown
@@ -740,18 +799,37 @@ function newPaymentError(rec, reason, now, cfg) {
   }
 }
 
+function settlePendingProbeFailure(rec, ex, pending, cls, now, cfg) {
+  if (cls.kind === 'exhausted') {
+    const nextErr = newPaymentError(rec, cls.reason, now, cfg)
+    nextErr.probeAfter = Math.max(ex.probeAfter || 0, pending.probeAfter || 0, now)
+    ex.probeAfter = Math.max(ex.probeAfter || 0, now)
+    ex.pendingError = nextErr
+    return
+  }
+  finishProbe(pending, false, now)
+  pending.until = now + cfg.probeCooldownMs
+  ex.probeAfter = Math.max(ex.probeAfter || 0, pending.probeAfter || 0)
+  console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
+}
+
 function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   const prev = rec.exhausted
   const cir = rec.circuit
   const exMatch = matchesProbe(prev, rowTime)
   if (matchesProbe(cir, rowTime)) tripCircuit(rec, cir, cls.reason, now, cfg, true)
   if (prev && prev.source === 'quota') {
+    const pending = prev.pendingError
     // Keep the HTTP verdict if the host later loses its reading. The host's
     // balance probe schedule remains independent of this fallback cooldown.
-    if (exMatch || !prev.pendingError || now >= prev.pendingError.until) {
-      prev.pendingError = newPaymentError(rec, cls.reason, now, cfg)
+    if (matchesProbe(pending, rowTime)) {
+      settlePendingProbeFailure(rec, prev, pending, cls, now, cfg)
+    } else if (exMatch || !pending || now >= pending.until) {
+      const nextErr = newPaymentError(rec, cls.reason, now, cfg)
+      nextErr.probeAfter = Math.max(prev.probeAfter || 0, pending?.probeAfter || 0, exMatch ? now : 0)
+      prev.pendingError = nextErr
     }
-    // Other in-flight 402s cannot push the host's balance ladder.
+    // Only a hit on the outer host quota window advances the balance ladder.
     if (exMatch) {
       failBalanceProbe(rec, prev, cls.reason, now, cfg)
     } else if (prev.probePassedAt > 0) {
@@ -763,20 +841,26 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   }
 
   if (prev && !exMatch && now < prev.until) return
-  rec.exhausted = newPaymentError(rec, cls.reason, now, cfg)
+  const next = newPaymentError(rec, cls.reason, now, cfg)
+  if (exMatch) next.probeAfter = Math.max(prev.probeAfter || 0, now)
+  rec.exhausted = next
   console.log(`auto-health: exhausted ${rec.key} (${cls.reason}${exMatch ? ', probe failed' : ''})`)
 }
 
 function handleTransientFailure(rec, cls, now, cfg, rowTime) {
   const ex = rec.exhausted
+  const pending = ex?.source === 'quota' ? ex.pendingError : null
   if (matchesProbe(ex, rowTime)) {
     if (ex.source === 'quota') {
       failBalanceProbe(rec, ex, cls.reason, now, cfg)
     } else {
-      finishProbe(ex)
+      finishProbe(ex, false, now)
       ex.until = now + cfg.probeCooldownMs
       console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
     }
+  }
+  if (matchesProbe(pending, rowTime)) {
+    settlePendingProbeFailure(rec, ex, pending, cls, now, cfg)
   }
   recordCircuitFail(rec, cls.reason, now, cfg, cls.immediate, rowTime)
 }
@@ -897,8 +981,15 @@ export function onUsage(row, options) {
   const rowTime = Number.isFinite(rawTime) && rawTime > 0 ? rawTime : now
 
   // Out-of-window rows must not decide a live probe or contaminate its score.
-  for (const probe of [rec.exhausted, rec.circuit]) {
-    if (probe && probe.probeStartedAt && !matchesProbe(probe, rowTime)) return
+  const ex = rec.exhausted
+  const pending = ex?.source === 'quota' ? ex.pendingError : null
+  for (const probe of [ex, rec.circuit]) {
+    if (probe && probe.probeStartedAt && !matchesProbe(probe, rowTime)) {
+      if (cls.kind !== 'ok' && matchesProbe(pending, rowTime)) {
+        settlePendingProbeFailure(rec, ex, pending, cls, now, cfg)
+      }
+      return
+    }
   }
   if (cls.kind === 'ok') {
     if (!acceptSuccess(rec, rowTime, now)) return
