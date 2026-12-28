@@ -758,14 +758,18 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
   const exMatch = matchesProbe(prev, rowTime)
   if (matchesProbe(cir, rowTime)) tripCircuit(rec, cir, cls.reason, now, cfg, true)
   if (prev && prev.source === 'quota') {
+    const pending = prev.pendingError
+    const pendingMatch = matchesProbe(pending, rowTime)
     // Keep the HTTP verdict if the host later loses its reading. The host's
     // balance probe schedule remains independent of this fallback cooldown.
-    if (exMatch || !prev.pendingError || now >= prev.pendingError.until) {
+    if (exMatch || pendingMatch || !pending || now >= pending.until) {
+      const decidedAt = exMatch || pendingMatch ? now : 0
       const nextErr = newPaymentError(rec, cls.reason, now, cfg)
-      nextErr.probeAfter = Math.max(prev.probeAfter || 0, prev.pendingError?.probeAfter || 0, exMatch ? now : 0)
+      nextErr.probeAfter = Math.max(prev.probeAfter || 0, pending?.probeAfter || 0, decidedAt)
+      if (pendingMatch) prev.probeAfter = Math.max(prev.probeAfter || 0, now)
       prev.pendingError = nextErr
     }
-    // Other in-flight 402s cannot push the host's balance ladder.
+    // Other in-flight 402s (including inner pendingError probe hits) cannot push the host's balance ladder.
     if (exMatch) {
       failBalanceProbe(rec, prev, cls.reason, now, cfg)
     } else if (prev.probePassedAt > 0) {
@@ -785,6 +789,7 @@ function handleExhaustedFailure(rec, cls, now, cfg, rowTime) {
 
 function handleTransientFailure(rec, cls, now, cfg, rowTime) {
   const ex = rec.exhausted
+  const pending = ex?.source === 'quota' ? ex.pendingError : null
   if (matchesProbe(ex, rowTime)) {
     if (ex.source === 'quota') {
       failBalanceProbe(rec, ex, cls.reason, now, cfg)
@@ -793,6 +798,12 @@ function handleTransientFailure(rec, cls, now, cfg, rowTime) {
       ex.until = now + cfg.probeCooldownMs
       console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
     }
+  }
+  if (matchesProbe(pending, rowTime)) {
+    finishProbe(pending, false, now)
+    pending.until = now + cfg.probeCooldownMs
+    ex.probeAfter = Math.max(ex.probeAfter || 0, pending.probeAfter || 0)
+    console.log(`auto-health: exhausted probe failed ${rec.key} (${cls.reason})`)
   }
   recordCircuitFail(rec, cls.reason, now, cfg, cls.immediate, rowTime)
 }
