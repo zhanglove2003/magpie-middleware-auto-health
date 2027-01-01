@@ -152,6 +152,10 @@ Once the plugin is enabled, Magpie adds an **Auto Health** tab in the sidebar's 
 
 The page runs in a sandboxed iframe without network access. It reads and writes only this plugin's own `options` through Magpie's bridge. A usage log you select is analyzed in the page and never uploaded.
 
+The local page service listens only on `127.0.0.1` (default port `34783`). During a plugin-host restart, it retries `EADDRINUSE` every 250 ms for up to 8 seconds so the previous host can release the port. Other errors fail immediately. If the port stays occupied, the error names the port and the `comparisonPort` option; choose a free port in the plugin options rather than stopping an unrelated process.
+
+本地页面服务仅监听 `127.0.0.1`，默认端口为 `34783`。插件宿主重启时，如遇 `EADDRINUSE`，每 250 ms 重试，最多等待 8 秒；其他错误立即返回。持续占用时，报错会注明端口及 `comparisonPort` 配置项，可在插件选项中指定空闲端口，不要停止无关进程。
+
 ### Speed comparison / 提速对比
 
 在 **Auto Health → 提速对比** 查看路由分组启用策略前后的响应表现。整个过程不改变路由，也不会额外调用模型。
@@ -177,6 +181,7 @@ The page runs in a sandboxed iframe without network access. It reads and writes 
 
 | Option | Type | Default | Description |
 |---|---|---|---|
+| `comparisonPort` | `number` | `34783` | Loopback page-service port (1–65535) / 本地页面服务端口，持续冲突时可改为空闲端口 |
 | `comparisonSince` | `number` | unset | Optional switch time (Unix ms) for the comparison page only / 可选的策略切换时间，仅供页面比较使用，不影响路由 |
 | `exhaustedThreshold` | `number` | `99.5` | Quota `used` percentage threshold at or above which a seat is host-blocked / 实时额度已用百分比达到该值即降级 |
 | `probeCooldownMin` | `number` | `60` | Cooldown minutes before a single half-open probe for error-exhausted seats / 报错耗尽后的半开试探冷却时间（分钟） |

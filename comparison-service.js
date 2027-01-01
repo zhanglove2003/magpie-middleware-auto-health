@@ -94,11 +94,30 @@ export function pageHandler(directory, port) {
   }
 }
 
+export async function listen(port, fetch, { intervalMs = 250, timeoutMs = 8000 } = {}) {
+  const deadline = performance.now() + timeoutMs
+  let bindError
+  for (;;) {
+    if (bindError && performance.now() >= deadline) {
+      throw new Error('Comparison service could not bind 127.0.0.1:' + port + ' within ' + timeoutMs +
+        'ms; set comparisonPort to a free port. ' + bindError.message, { cause: bindError })
+    }
+    try {
+      return Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 128, fetch })
+    } catch (error) {
+      if (error?.code !== 'EADDRINUSE') throw error
+      bindError = error
+      const remaining = deadline - performance.now()
+      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, remaining)))
+    }
+  }
+}
+
 export default {
   id: 'auto-health',
   async server({ directory }, options) {
     const port = servicePort(options?.[service.option])
-    Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 128, fetch: pageHandler(directory, port) })
+    await listen(port, pageHandler(directory, port))
     return {}
   }
 }
