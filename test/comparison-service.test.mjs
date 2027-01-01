@@ -13,6 +13,11 @@ const { port, option } = pkg.magpie.page.service
 const host = '127.0.0.1:' + port
 const since = Date.parse('2026-01-02T00:00:00Z')
 
+test('the sidebar version matches the package version', () => {
+  const source = readFileSync(new URL('../page/app.js', import.meta.url), 'utf8')
+  assert.equal(source.match(/const VERSION = "([^"]+)"/)[1], pkg.version)
+})
+
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'auto-health-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
