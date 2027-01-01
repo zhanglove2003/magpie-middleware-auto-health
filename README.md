@@ -225,14 +225,37 @@ npm test
 
 The suite imports a fresh module instance per test (simulating Magpie's isolated runtimes) and uses official seat and usage-row shapes.
 
-## Releasing / 发布
+## Development workflow / 开发流程
+
+Keep only two long-lived branches: `dev` for development and `main` for reviewed, tested changes. Develop on `dev`, then open a PR from `dev` into `main`; do not commit directly to `main`.
+
+仅保留 `main` 和 `dev`：在 `dev` 开发，通过 PR 合入 `main`，不直接向 `main` 提交代码。功能或修复合入前必须同步更新 `package.json` 的版本号：兼容性修复升 patch，兼容性功能升 minor，不兼容变更升 major。版本号应包含在同一 PR 中；仅改版本号不代表已发布。
+
+Prepare the version on `dev` without creating a release tag:
 
 ```bash
-npm version minor -m "chore(release): v%s"   # or patch / major
-git push origin main --follow-tags
+npm version patch --no-git-tag-version
 ```
 
-Pushing the `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it verifies the tag against `package.json`, runs the test suite, publishes to npm with provenance via npm Trusted Publishing (no token secret needed) and creates the GitHub Release with generated notes. Pull requests and pushes to `main` are tested by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Node.js 20 and 22. / 推送 `v*` 标签即自动跑测试、发布 npm 并生成 GitHub Release；PR 与 `main` 推送由 CI 在 Node 20/22 上测试。
+Use `minor` or `major` instead of `patch` as appropriate. Include the version change with the implementation, push `dev`, and create the PR into `main`. After CI and required review, merge the PR and fast-forward `dev` to the resulting `main` commit. Run builds and tests in the authorized remote environment, not on the local editing workstation.
+
+根据变更选择 `patch`、`minor` 或 `major`，不要对已更新的版本重复执行。版本改动与实现一起提交到 `dev`，创建 `dev → main` PR；CI 和必要复审完成后合并，再将 `dev` 快进同步到 `main`。编译和测试在授权远端环境执行。本次端口重试修复对应版本为 `1.4.1`。
+
+## Releasing / 发布
+
+Only after explicit release approval, create the tag on the merged `main` commit whose `package.json` already contains the intended version. Do not bump the version or create a tag directly on an unmerged development commit.
+
+只有获得明确发布授权后，才在已合并且 CI 通过的 `main` 提交上创建版本标签；标签版本必须与 `package.json` 一致。不得通过在 `main` 直接改版本或给未合并的开发提交打标签绕过 PR。
+
+```bash
+git switch main
+git pull --ff-only origin main
+version="$(node -p "require('./package.json').version")"
+git tag -a "v${version}" -m "Release v${version}"
+git push origin "v${version}"
+```
+
+Pushing the `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it verifies the tag against `package.json`, runs the test suite, publishes to npm with provenance via npm Trusted Publishing (no token secret needed) and creates the GitHub Release with generated notes. Pull requests and pushes to `main` or `dev` are tested by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Node.js 20 and 22, with real Bun port-binding checks on Windows and Linux. / 推送 `v*` 标签即自动跑测试、发布 npm 并生成 GitHub Release；PR、`main` 和 `dev` 推送均执行 CI。
 
 ## Observing Logs / 查看运行日志
 
