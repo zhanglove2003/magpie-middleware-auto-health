@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
-import { pageHandler } from '../comparison-service.js'
+import service, { listen, pageHandler } from '../comparison-service.js'
 import comparison from '../page/compare.js'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)))
@@ -47,6 +47,72 @@ test('the packaged service hosts the settings page and only its declared assets'
   }
   for (const query of ['days=1', 'since=10&days=2', 'since=NaN&days=7', 'days=30&since=' + (Date.now() + 60000)]) {
     assert.equal((await report(query)).status, 400)
+  }
+})
+
+function mockBun(t, serve) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'Bun')
+  Object.defineProperty(globalThis, 'Bun', { configurable: true, writable: true, value: { serve } })
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'Bun', original)
+    else delete globalThis.Bun
+  })
+}
+
+test('an available comparison port binds once without changing server options', async t => {
+  const handler = () => new Response()
+  const server = { port: 35123 }
+  let calls = 0
+  mockBun(t, options => {
+    calls++
+    assert.deepEqual(options, { hostname: '127.0.0.1', port: 35123, maxRequestBodySize: 128, fetch: handler })
+    return server
+  })
+  assert.equal(await listen(35123, handler), server)
+  assert.equal(calls, 1)
+})
+
+test('the service retries the configured comparisonPort and reuses its page handler', async t => {
+  const { directory } = await fixture(t)
+  const calls = []
+  mockBun(t, options => {
+    calls.push(options)
+    if (calls.length <= 2) throw Object.assign(new Error('Port in use'), { code: 'EADDRINUSE' })
+    return { port: options.port }
+  })
+  assert.deepEqual(await service.server({ directory }, { comparisonPort: 35123 }), {})
+  assert.equal(calls.length, 3)
+  for (const call of calls) {
+    assert.deepEqual(call, { hostname: '127.0.0.1', port: 35123, maxRequestBodySize: 128, fetch: calls[0].fetch })
+  }
+  const response = await calls[0].fetch(new Request('http://127.0.0.1:35123/', { headers: { host: '127.0.0.1:35123' } }))
+  assert.equal(response.status, 200)
+  assert.match(await response.text(), /service-bridge\.js/)
+})
+
+test('persistent EADDRINUSE has a bounded retry and an actionable error with its cause', async t => {
+  const cause = Object.assign(new Error('Port in use'), { code: 'EADDRINUSE' })
+  let calls = 0
+  mockBun(t, () => { calls++; throw cause })
+  const started = performance.now()
+  await assert.rejects(listen(35124, () => new Response(), { intervalMs: 5, timeoutMs: 100 }), error => {
+    assert.match(error.message, /127\.0\.0\.1:35124 within 100ms; set comparisonPort/)
+    assert.equal(error.cause, cause)
+    return true
+  })
+  assert.ok(calls > 1)
+  assert.ok(performance.now() - started >= 100)
+})
+
+test('non-address-in-use failures are propagated immediately without retry', async t => {
+  let cause
+  let calls = 0
+  mockBun(t, () => { calls++; throw cause })
+  for (const error of [Object.assign(new Error('Permission denied'), { code: 'EACCES' }), new RangeError('Invalid port')]) {
+    cause = error
+    calls = 0
+    await assert.rejects(listen(35125, () => new Response()), error => error === cause)
+    assert.equal(calls, 1)
   }
 })
 
