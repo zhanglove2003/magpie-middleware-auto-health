@@ -227,7 +227,7 @@ The suite imports a fresh module instance per test (simulating Magpie's isolated
 
 ## Development workflow / 开发流程
 
-Keep only two long-lived branches: `dev` for development and `main` for reviewed, tested changes. Develop on `dev`, then open a PR from `dev` into `main`; do not commit directly to `main`.
+Keep only two long-lived branches: `dev` for development and `main` for reviewed, tested changes. Develop on `dev`, then open a PR from `dev` into `main`; do not commit directly to `main`. Keep the sidebar `VERSION` in `page/app.js` synchronized with `package.json`; a regression test checks this.
 
 仅保留 `main` 和 `dev`：在 `dev` 开发，通过 PR 合入 `main`，不直接向 `main` 提交代码。功能或修复合入前必须同步更新 `package.json` 的版本号：兼容性修复升 patch，兼容性功能升 minor，不兼容变更升 major。版本号应包含在同一 PR 中；仅改版本号不代表已发布。
 
